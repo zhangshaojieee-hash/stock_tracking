@@ -88,7 +88,7 @@ def weekly_maintenance():
     注: 本脚本由cron在周一~周五触发, 故挂在周一执行(原方案的周日不会被触发)"""
     import db
     try:
-        db.kscan_prune(400)
+        db.kscan_prune(1200)
         c = db.conn()
         old_il = c.isolation_level
         c.isolation_level = None       # VACUUM/PRAGMA不能在事务内执行

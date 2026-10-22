@@ -11,6 +11,7 @@ const KChart = {
   data: [],          // [[date, open, close, high, low, volume], ...]
   ma: {},            // {5: [...], 10: [...], 20: [...], 60: [...]}
   macd: null,        // {dif: [...], dea: [...], hist: [...]}(与data等长, 前部为null)
+  divergences: {bull: [], bear: [], byIndex: {}},
   win: null,         // {start, end} 索引窗口
   hover: null,       // {x, y} 鼠标位置
   code: '', tf: 'day',
@@ -86,34 +87,70 @@ const KChart = {
     });
   },
 
-  /* 标准 MACD(12,26,9): DIF=EMA12-EMA26, DEA=EMA9(DIF), HIST=2*(DIF-DEA) */
+  /* 默认MACD: DIFF=EMA(CLOSE,12)-EMA(CLOSE,26), DEA=EMA(DIFF,9). */
   calcMacd() {
     const closes = this.data.map(r => r[2]);
     const n = closes.length;
     const dif = new Array(n).fill(null);
     const dea = new Array(n).fill(null);
     const hist = new Array(n).fill(null);
-    if (n < 26) { this.macd = {dif, dea, hist}; return; }
-    const ema = (p) => {
-      const out = new Array(n).fill(null);
+    const ema = (values, p) => {
+      const out = new Array(values.length).fill(null);
       const k = 2 / (p + 1);
       let prev = null;
-      for (let i = 0; i < n; i++) {
-        prev = prev == null ? closes[i] : closes[i] * k + prev * (1 - k);
+      for (let i = 0; i < values.length; i++) {
+        const value = values[i];
+        if (value == null || !Number.isFinite(value)) continue;
+        prev = prev == null ? value : value * k + prev * (1 - k);
         out[i] = prev;
       }
       return out;
     };
-    const ema12 = ema(12), ema26 = ema(26);
-    const k9 = 2 / (9 + 1);
-    let deaPrev = null;
+    const ema12 = ema(closes, 12), ema26 = ema(closes, 26);
     for (let i = 0; i < n; i++) {
+      if (ema12[i] == null || ema26[i] == null) continue;
       dif[i] = ema12[i] - ema26[i];
-      deaPrev = deaPrev == null ? dif[i] : dif[i] * k9 + deaPrev * (1 - k9);
-      dea[i] = deaPrev;
+    }
+    const deaValues = ema(dif, 9);
+    for (let i = 0; i < n; i++) {
+      if (dif[i] == null || deaValues[i] == null) continue;
+      dea[i] = deaValues[i];
       hist[i] = 2 * (dif[i] - dea[i]);
     }
     this.macd = {dif, dea, hist};
+    this.calcDivergences();
+  },
+
+  /* 金叉/死叉时, 比较价格与DIF相对上一次同类交叉的高低。 */
+  calcDivergences() {
+    const bull = [], bear = [], byIndex = {};
+    if (!this.macd) {
+      this.divergences = {bull, bear, byIndex};
+      return;
+    }
+    let lastGolden = null, lastDeath = null;
+    for (let i = 1; i < this.data.length; i++) {
+      const dif = this.macd.dif[i], dea = this.macd.dea[i];
+      const prevDif = this.macd.dif[i - 1], prevDea = this.macd.dea[i - 1];
+      if ([dif, dea, prevDif, prevDea].some(v => v == null)) continue;
+      if (prevDif <= prevDea && dif > dea) {
+        if (lastGolden != null && this.data[lastGolden][2] > this.data[i][2] &&
+            dif > this.macd.dif[lastGolden]) {
+          const item = {type: 'bull', start: lastGolden, end: i};
+          bull.push(item); byIndex[i] = item;
+        }
+        lastGolden = i;
+      }
+      if (prevDea <= prevDif && dea > dif) {
+        if (lastDeath != null && this.data[lastDeath][2] < this.data[i][2] &&
+            this.macd.dif[lastDeath] > dif) {
+          const item = {type: 'bear', start: lastDeath, end: i};
+          bear.push(item); byIndex[i] = item;
+        }
+        lastDeath = i;
+      }
+    }
+    this.divergences = {bull, bear, byIndex};
   },
 
   /* ---------- 双端滑条 ---------- */
@@ -333,6 +370,34 @@ const KChart = {
       };
       drawLine(this.macd.dif, this.DIF_COLOR);
       drawLine(this.macd.dea, this.DEA_COLOR);
+
+      // 背离标记: 连线连接两次同类交叉, 标签落在当前确认交叉处。
+      const drawDivergence = (item, color, label, above) => {
+        const a = item.start, b = item.end;
+        if (b < off || a > this.win.end) return;
+        const xa = xC(a - off), xb = xC(b - off);
+        const ya = yM(this.macd.dea[a]), yb = yM(this.macd.dea[b]);
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.moveTo(xa, ya); ctx.lineTo(xb, yb); ctx.stroke();
+        ctx.setLineDash([]);
+        [ [xa, ya], [xb, yb] ].forEach(([x, y]) => {
+          ctx.beginPath(); ctx.arc(x, y, 3, 0, Math.PI * 2); ctx.fill();
+        });
+        const labelY = Math.max(macdTop + 10, Math.min(macdTop + macdH - 3,
+          yb + (above ? -13 : 13)));
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = xb > plotW - 42 ? 'right' : 'left';
+        ctx.fillText(label, xb > plotW - 42 ? xb - 5 : xb + 5, labelY);
+        ctx.restore();
+      };
+      (this.divergences.bull || []).forEach(item =>
+        drawDivergence(item, '#e05252', '底背离', false));
+      (this.divergences.bear || []).forEach(item =>
+        drawDivergence(item, '#4a78d1', '顶背离', true));
     }
 
     // ---- 十字光标 ----

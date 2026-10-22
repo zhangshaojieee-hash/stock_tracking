@@ -67,7 +67,7 @@ def phase1_backfill():
     t0 = time.time()
     for gi, ((code, tf), sigs) in enumerate(groups.items(), 1):
         try:
-            klines = webui.fetch_kline(code, tf, 800)
+            klines = webui.fetch_model_kline(code, tf, 800)
         except Exception:
             fail += len(sigs)
             continue
@@ -152,7 +152,7 @@ def phase2_dataset():
     t0 = time.time()
     for gi, ((code, tf), ss) in enumerate(groups.items(), 1):
         try:
-            klines = webui.fetch_kline(code, tf, 800)
+            klines = webui.fetch_model_kline(code, tf, 800)
         except Exception:
             continue
         if len(klines) < 80:

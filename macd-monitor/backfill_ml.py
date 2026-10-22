@@ -37,7 +37,7 @@ done = skip = 0
 t0 = time.time()
 for gi, ((code, tf), ss) in enumerate(groups.items(), 1):
     try:
-        klines = webui.fetch_kline(code, tf, 800)
+        klines = webui.fetch_model_kline(code, tf, 800)
     except Exception:
         skip += len(ss)
         continue

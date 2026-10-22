@@ -20,33 +20,41 @@
   <!-- ============ 左侧导航栏 ============ -->
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-logo">M</div>
+      <button class="brand-control" id="brandControl" type="button" onclick="goBackView()"
+              aria-label="MACD 监控首页" title="MACD 监控首页">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <span class="brand-arrow" aria-hidden="true">←</span>
+      </button>
       <div class="brand-txt"><b>MACD 监控</b><span>行情 · 信号 · AI</span></div>
     </div>
     <nav class="side-nav">
       <div class="nav-group">总览</div>
-      <a class="nav-item active" data-view="overview" onclick="showView('overview')">
+      <a class="nav-item active" data-view="overview" onclick="selectSection('overview')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         <span>概览</span>
       </a>
       <div class="nav-group">功能区</div>
-      <a class="nav-item" data-view="chart" onclick="showView('chart')">
+      <a class="nav-item" data-view="radar" onclick="selectSection('radar')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 12l5-5M12 3v2M21 12h-2M12 21v-2M3 12h2"/><circle cx="12" cy="12" r="1.5"/></svg>
+        <span>选股雷达</span>
+      </a>
+      <a class="nav-item" data-view="chart" onclick="selectSection('chart')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 3v3.5M7 16.5V21M17 3v6M17 18v3"/><rect x="4.5" y="6.5" width="5" height="10" rx="1"/><rect x="14.5" y="9" width="5" height="9" rx="1"/></svg>
         <span>图表分析</span>
       </a>
-      <a class="nav-item" data-view="div" onclick="showView('div')">
+      <a class="nav-item" data-view="div" onclick="selectSection('div')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12h4l3-7.5 4.5 15 3-7.5h4.5"/></svg>
         <span>底背离信号</span>
       </a>
-      <a class="nav-item" data-view="ai" onclick="showView('ai')">
+      <a class="nav-item" data-view="ai" onclick="selectSection('ai')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M11 4l1.6 4L16.5 9.6 12.6 11.2 11 15.2 9.4 11.2 5.5 9.6 9.4 8z"/><path d="M18.5 13.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg>
         <span>AI 选股</span>
       </a>
-      <a class="nav-item" data-view="macro" onclick="showView('macro')">
+      <a class="nav-item" data-view="macro" onclick="selectSection('macro')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 2.6 4 5.6 4 9s-1.2 6.4-4 9c-2.8-2.6-4-5.6-4-9s1.2-6.4 4-9z"/></svg>
         <span>宏观通胀</span>
       </a>
-      <a class="nav-item" data-view="sys" onclick="showView('sys')">
+      <a class="nav-item" data-view="sys" onclick="selectSection('sys')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="13" rx="2"/><path d="M7 9l2.5 2.5L7 14M12.5 14H17"/></svg>
         <span>系统状态</span>
       </a>
@@ -88,14 +96,14 @@
           <div class="panel ov-card">
             <div class="ov-card-head">
               <h3>最新底背离信号 <small>最新扫描日 · 按确认日期排序</small></h3>
-              <a class="ov-more" onclick="showView('div')">全部信号 →</a>
+              <a class="ov-more" onclick="selectSection('div')">全部信号 →</a>
             </div>
             <div id="ovDivs" class="ov-list"></div>
           </div>
           <div class="panel ov-card">
             <div class="ov-card-head">
               <h3>自选异动 <small>按当日涨跌幅排序</small></h3>
-              <a class="ov-more" onclick="showView('chart')">管理自选 →</a>
+              <a class="ov-more" onclick="selectSection('chart')">管理自选 →</a>
             </div>
             <div id="ovWatch" class="ov-list"></div>
           </div>
@@ -103,9 +111,48 @@
         <div class="panel ov-ai">
           <div class="ov-card-head">
             <h3>AI 短线精选 <small id="ovAiSub">涨停板策略 · 每交易日 18:00 自动运行</small></h3>
-            <a class="ov-more" onclick="showView('ai')">进入 AI 选股 →</a>
+            <a class="ov-more" onclick="selectSection('ai')">进入 AI 选股 →</a>
           </div>
           <div id="ovAi" class="ov-ai-body"></div>
+        </div>
+      </section>
+
+      <!-- ===== 视图: 手机选股雷达 ===== -->
+      <section class="view" id="view-radar">
+        <header class="view-head">
+          <div>
+            <h2>选股雷达</h2>
+            <p class="vh-sub">底背离候选 · 共振优先 · 实时行情</p>
+          </div>
+          <div class="vh-meta mono" id="radarUpd">等待扫描</div>
+        </header>
+        <div class="panel radar-panel">
+          <div class="radar-note">已确认的日线底背离优先展示；盘中 60 分钟预览仍需收盘确认。</div>
+          <div class="radar-filters">
+            <select id="radarTf" onchange="applyRadarFilters()">
+              <option value="">全部周期</option>
+              <option value="day" selected>日线</option>
+              <option value="week">周线</option>
+            </select>
+            <select id="radarPriority" onchange="applyRadarFilters()">
+              <option value="">全部优先级</option>
+              <option value="high" selected>高优先级</option>
+              <option value="medium">中优先级</option>
+            </select>
+            <select id="radarRes" onchange="applyRadarFilters()">
+              <option value="0">共振分 ≥ 0</option>
+              <option value="3" selected>共振分 ≥ 3</option>
+              <option value="5">共振分 ≥ 5</option>
+            </select>
+            <select id="radarTfRes" onchange="applyRadarFilters()">
+              <option value="0" selected>多周期 ≥ 0</option>
+              <option value="2">多周期 ≥ 2</option>
+              <option value="3">多周期 = 3</option>
+            </select>
+            <input id="radarQ" placeholder="名称 / 代码" oninput="applyRadarFilters()">
+          </div>
+          <div class="radar-summary" id="radarSummary"></div>
+          <div class="radar-list" id="radarList"><div class="empty">等待全市场扫描结果</div></div>
         </div>
       </section>
 

@@ -322,6 +322,98 @@ def hub_scan_progress():
         _hub_push({"type": "scan_done"})
 
 
+# ---------------- 手机选股雷达 ----------------
+# 雷达复用最近一次全市场底背离扫描结果，按共振分/模型分/实时行情排序。
+# 盘中不重复拉取全市场K线，避免数据源限流；每15分钟刷新候选行情。
+RADAR_SEC = 900
+RADAR_MAX_ROWS = 200
+RADAR_LOCK = threading.Lock()
+RADAR_ROWS = []
+RADAR_TS = 0
+RADAR_RES_MAX = 100       # 只对高分候选计算全市场多周期共振, 控制行情请求量
+RADAR_RES_CACHE_SEC = 900
+RADAR_RES_CACHE = {}      # code -> (timestamp, resonance rows)
+
+
+def _radar_priority(ml, score, resonance_count=0):
+    """模型分优先; 没有模型时用共振分和多周期共振兜底。"""
+    if ml is not None:
+        return "high" if ml >= 75 or resonance_count >= 3 else "medium" if ml >= 60 or resonance_count >= 2 else "low"
+    return "high" if resonance_count >= 3 or (score or 0) >= 5 else "medium" if resonance_count >= 2 or (score or 0) >= 3 else "low"
+
+
+def _radar_resonance(code, name, now):
+    cached = RADAR_RES_CACHE.get(code)
+    if cached and time.time() - cached[0] < RADAR_RES_CACHE_SEC:
+        return cached[1]
+    try:
+        rows = _resonance_one(code, name, now)
+    except Exception:
+        rows = []
+    RADAR_RES_CACHE[code] = (time.time(), rows)
+    return rows
+
+
+def _radar_refresh():
+    """刷新底背离候选的实时行情和60m/日/周多周期共振。"""
+    global RADAR_TS, RADAR_ROWS
+    from concurrent.futures import ThreadPoolExecutor
+
+    now = now_cst()
+    rows = db.div_rows(DIV_KEEP_DAYS)
+    rows = [r for r in rows if (r.get("score") or 0) >= 3]
+    rows.sort(key=lambda r: (r.get("ml_score") is not None,
+                             r.get("ml_score") or 0,
+                             r.get("score") or 0,
+                             r.get("confirm") or ""), reverse=True)
+    rows = rows[:RADAR_MAX_ROWS]
+    quotes = fetch_quotes([r["code"] for r in rows]) if rows else {}
+    res_rows = {}
+    res_candidates = rows[:RADAR_RES_MAX]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futures = {ex.submit(_radar_resonance, r["code"], r["name"], now): r["code"]
+                   for r in res_candidates}
+        for fu, code in futures.items():
+            try:
+                res_rows[code] = fu.result()
+            except Exception:
+                res_rows[code] = []
+    out = []
+    for r in rows:
+        q = quotes.get(r["code"]) or {}
+        resonance = res_rows.get(r["code"], [])
+        best = max(resonance, key=lambda x: len(x.get("tfs", [])), default={})
+        count = len(best.get("tfs", []))
+        rr = dict(r)
+        rr.update({"price_now": q.get("price"), "chg_pct": q.get("chg_pct"),
+                   "amount": q.get("amount"), "resonance_count": count,
+                   "radar_priority": _radar_priority(r.get("ml_score"), r.get("score"), count),
+                   "multi_tf": best.get("tfs", []),
+                   "multi_tf_dir": best.get("dir"),
+                   "resonance_detail": best.get("detail", [])})
+        out.append(rr)
+    out.sort(key=lambda r: (r["radar_priority"] == "high",
+                            r.get("resonance_count") or 0,
+                            r["radar_priority"] == "medium",
+                            r.get("ml_score") or 0, r.get("score") or 0,
+                            r.get("chg_pct") or -999), reverse=True)
+    with RADAR_LOCK:
+        RADAR_ROWS = out
+        RADAR_TS = time.time()
+    _hub_push({"type": "radar", "data": out, "ts": RADAR_TS})
+
+
+def _radar_loop():
+    while True:
+        try:
+            now = now_cst()
+            if is_trading_time(now) or time.time() - RADAR_TS > RADAR_SEC:
+                _radar_refresh()
+        except Exception as e:
+            obs.record("ERROR", "radar", f"选股雷达刷新失败: {e!r}")
+        time.sleep(RADAR_SEC)
+
+
 # ---------------- 盘中实时背离预览(自选股60分钟线) ----------------
 # 交易时段每5分钟对自选股的60分钟K线跑一轮底背离检测(基于已收盘60分钟线),
 # 结果经SSE推给前端展示"盘中预览"徽章, 并以低优先级文本推送飞书(每信号每日一次);
@@ -451,7 +543,7 @@ def _resonance_one(code, name, now, bars60=None):
     if bars60 is None:
         bars60 = _intraday_bars60(code, now)
     if bars60:
-        closes = [c for _, c in bars60]
+        closes = [b[1] for b in bars60]
         dif, dea, _ = calc_macd(closes)
         sigs["60m"] = recent_tf_signals("60m", bars60, dif, dea, len(bars60) - 1)
         last_close = closes[-1]
@@ -469,9 +561,10 @@ def _resonance_one(code, name, now, bars60=None):
         if last < 60:
             continue
         bars2 = bars[:last + 1]
-        closes = [c for _, c in bars2]
+        closes = [b[2] for b in bars2]
+        signal_bars = [(b[0], b[2]) for b in bars2]
         dif, dea, _ = calc_macd(closes)
-        sigs[tf] = recent_tf_signals(tf, bars2, dif, dea, last)
+        sigs[tf] = recent_tf_signals(tf, signal_bars, dif, dea, last)
         if tf == "day":
             last_close = closes[-1]
     if last_close is None:
@@ -604,7 +697,7 @@ def _sina_kline(code, tf, n):
             for b in bars:
                 key = datetime.strptime(b[0], "%Y-%m-%d").isocalendar()[:2]
                 if key != cur_key:
-                    out.append(b)
+                    out.append(list(b))
                     cur_key = key
                 else:  # 同周合并开高低收
                     last = out[-1]
@@ -670,43 +763,217 @@ def fetch_kline(code, tf="day", n=800):
     return _sina_kline(code, tf, n)
 
 
+# ---------------- 周线直接接口优先, 日线聚合自适应兜底 ----------------
+
+WEEK_DIRECT_LOCK = threading.Lock()
+WEEK_DIRECT_STATE = {
+    "attempts": 0,
+    "failures": 0,
+    "consecutive_failures": 0,
+    "fallback": False,
+}
+WEEK_DIRECT_FAIL_STREAK = 8
+WEEK_DIRECT_MIN_ATTEMPTS = 20
+WEEK_DIRECT_FAIL_RATE = 0.4
+
+
+def _reset_week_direct_state():
+    with WEEK_DIRECT_LOCK:
+        WEEK_DIRECT_STATE.update(attempts=0, failures=0,
+                                 consecutive_failures=0, fallback=False)
+
+
+def _week_direct_fallback():
+    with WEEK_DIRECT_LOCK:
+        return bool(WEEK_DIRECT_STATE["fallback"])
+
+
+def _record_week_direct_result(ok):
+    with WEEK_DIRECT_LOCK:
+        state = WEEK_DIRECT_STATE
+        state["attempts"] += 1
+        if ok:
+            state["consecutive_failures"] = 0
+            return
+        state["failures"] += 1
+        state["consecutive_failures"] += 1
+        rate = state["failures"] / state["attempts"]
+        if (state["consecutive_failures"] >= WEEK_DIRECT_FAIL_STREAK
+                or (state["attempts"] >= WEEK_DIRECT_MIN_ATTEMPTS
+                    and rate >= WEEK_DIRECT_FAIL_RATE)):
+            state["fallback"] = True
+
+
+def _fetch_direct_kline(code, tf, n):
+    """只请求腾讯直接K线, 失败返回空列表, 不切新浪以便触发统一降级。"""
+    n = max(6, min(int(n or 800), 800))
+    urls = [
+        f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},{tf},,,{n},qfq",
+        f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},{tf},,,{n},",
+        f"https://ifzq.gtimg.cn/appstock/app/kline/kline?param={code},{tf},,,{n}",
+    ]
+    for url in urls:
+        try:
+            r = robust_get(url, timeout=10)
+            data = r.json().get("data", {}).get(code, {})
+            raw = data.get(f"qfq{tf}") or data.get(tf)
+            if raw and len(raw) > 5:
+                return [[row[0], float(row[1]), float(row[2]),
+                         float(row[3]), float(row[4]), float(row[5])]
+                        for row in raw]
+        except Exception:
+            continue
+    return []
+
+
+def _week_key(label):
+    return datetime.strptime(str(label)[:10], "%Y-%m-%d").date().isocalendar()[:2]
+
+
+def _normalize_direct_week_labels(direct, local):
+    """保留直接周线OHLC, 仅把标签映射到系统已有的周初日期口径。"""
+    local_labels = {_week_key(row[0]): row[0] for row in local}
+    for row in direct:
+        try:
+            row[0] = local_labels.get(_week_key(row[0]), row[0])
+        except (TypeError, ValueError):
+            continue
+    return direct
+
+
+def _merge_weekly_bars(cached, fresh, local, n):
+    """按ISO周合并直接周线, 新数据覆盖同周旧值并统一日期标签。"""
+    local_labels = {_week_key(row[0]): row[0] for row in local}
+    merged = {}
+    for row in (cached or []) + (fresh or []):
+        try:
+            key = _week_key(row[0])
+        except (TypeError, ValueError):
+            continue
+        item = list(row)
+        item[0] = local_labels.get(key, item[0])
+        merged[key] = item
+    return [merged[key] for key in sorted(merged)[-n:]]
+
+
+def _complete_weekly_rows(rows, now):
+    out = []
+    for row in rows or []:
+        try:
+            if bar_complete("week", row[0], now):
+                out.append(list(row))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def fetch_weekly_preferred(code, day_klines, now=None, n=800):
+    """直接周线优先; 日常只拉增量, 失败/熔断时用日线本地聚合。"""
+    now = now or now_cst()
+    local = _aggregate_weekly(day_klines, now)
+    if len(local) < 120 or _week_direct_fallback():
+        return local
+
+    cached = db.kscan_load(code, "week", n)
+    full_due = time.time() - db.kscan_full_ts(code, "week") >= _KSCAN_FULL_SEC
+    if cached and not full_due and _week_key(cached[-1][0]) >= _week_key(local[-1][0]):
+        return cached
+    request_n = n if full_due or len(cached) < 120 else 12
+    direct = _complete_weekly_rows(
+        _fetch_direct_kline(code, "week", request_n), now)
+    if direct and len(direct) >= (120 if request_n == n else 1):
+        _record_week_direct_result(True)
+        merged = _merge_weekly_bars(cached, direct, local, n)
+        if len(merged) >= 120:
+            try:
+                db.kscan_save(code, "week", direct, full=(request_n == n))
+            except Exception:
+                pass
+            return merged
+
+    _record_week_direct_result(False)
+    return local
+
+
+def fetch_model_kline(code, tf="day", n=800):
+    """训练/回填使用与扫描一致的日线优先、直接周线自适应口径。"""
+    day = fetch_kline_scan(code, "day", max(800, n))
+    if tf == "day":
+        return day
+    return fetch_weekly_preferred(code, day, now_cst(), n)
+
+
 # ---------------- 全市场扫描K线日级缓存(SQLite) ----------------
 # 每标的每周期每日最多一次网络拉取, 其余走SQLite; 超过7天强制重新全量
 # 拉取一次修正前复权漂移; 缓存只存收盘定型K线(盘中手动扫描不写缓存)
 
 _KSCAN_FULL_SEC = 7 * 86400
+_KSCAN_INCREMENTAL_N = {"day": 40, "week": 12}
+
+
+def _merge_scan_bars(cached, fresh, n):
+    """按K线日期合并增量结果, 新数据覆盖同日期旧值。"""
+    merged = {str(row[0]): list(row) for row in cached or []}
+    for row in fresh or []:
+        merged[str(row[0])] = list(row)
+    labels = sorted(merged)
+    return [merged[label] for label in labels[-n:]]
+
+
+def _scan_cache_reaches(cached, tf, latest):
+    if not cached or not latest:
+        return False
+    try:
+        if tf == "week":
+            return _week_key(cached[-1][0]) >= _week_key(latest)
+    except (TypeError, ValueError):
+        return False
+    return str(cached[-1][0]) >= str(latest)
 
 
 def fetch_kline_scan(code, tf="day", n=800):
     """全市场扫描专用K线获取(带SQLite日级缓存)。
-    缓存最新K线已达最近收盘交易日(以上证指数最新K线为准)且距上次全量
-    刷新不足7天时直接读库; 否则网络拉取, 剔除未收盘K线后写库缓存。"""
+    缓存最新K线已达最近收盘交易日(以上证指数最新K线为准)、数量足够且距上次
+    全量刷新不足7天时直接读库; 否则网络拉取, 剔除未收盘K线后写库缓存。"""
     now = now_cst()
     try:
         cached = db.kscan_load(code, tf, n)
-        if cached:
-            # 新鲜度基准: 指数最新K线日期(含盘中当根) -> 缓存落后即需要网络增量
-            try:
-                latest = (_index_bars() or [None])[-1][0] or now.strftime("%Y-%m-%d")
-            except Exception:
-                latest = now.strftime("%Y-%m-%d")
-            if db.kscan_last(code, tf) >= latest:
-                if time.time() - db.kscan_full_ts(code, tf) < _KSCAN_FULL_SEC:
-                    return cached
+        full_due = time.time() - db.kscan_full_ts(code, tf) >= _KSCAN_FULL_SEC
+        try:
+            latest = (_index_bars() or [None])[-1][0]
+        except Exception:
+            latest = None
+        if (cached and len(cached) >= n and not full_due
+                and _scan_cache_reaches(cached, tf, latest)):
+            return cached
+        if cached and not full_due:
+            # 日常只取最近增量, 历史K线继续复用SQLite缓存。
+            fresh = fetch_kline(code, tf, _KSCAN_INCREMENTAL_N.get(tf, 40))
+            bars = list(fresh or [])
+            while bars and not bar_complete(tf, bars[-1][0], now):
+                bars.pop()
+            merged = _merge_scan_bars(cached, bars, n)
+            required = n if tf == "day" else min(n, 120)
+            if len(merged) >= required:
+                if bars:
+                    db.kscan_save(code, tf, bars, full=False)
+                return merged
     except Exception:
-        cached = None   # 缓存读失败(锁/损坏等)直接走网络
+        cached = None   # 缓存读失败(锁/损坏等)直接走全量网络
+        full_due = True
+
+    # 首次无缓存或达到校正周期时, 拉取完整窗口并刷新全量校正时间。
     fresh = fetch_kline(code, tf, n)
     if fresh and len(fresh) > 60:
-        # 只缓存已收盘定型K线(剔除盘中未收盘当根, 防半根K线污染缓存)
         bars = list(fresh)
         while bars and not bar_complete(tf, bars[-1][0], now):
             bars.pop()
         if len(bars) > 60:
             try:
-                db.kscan_save(code, tf, bars)
+                db.kscan_save(code, tf, bars, full=True)
             except Exception:
                 pass
-        return fresh
+        return _merge_scan_bars(cached, bars, n)
     return cached or fresh
 
 
@@ -991,7 +1258,7 @@ DIV_SCAN = {"ts": 0, "rows": [], "scanning": False, "done": 0, "total": 0}
 DIV_SCAN_HOUR = 16          # 每个交易日收盘后16:00才开始全量扫描
 _SCAN_NOW = threading.Event()   # 前端"立即更新"手动触发, 唤醒扫描线程
 DIV_RECENT = 100            # 只保留最近100周期内成立的背离
-DIV_KLINE_N = 350           # 拉取K线根数: 100周期窗口 + 极值间隔 + MACD预热
+DIV_KLINE_N = 800           # 日线窗口: 同时本地聚合出足够的周线MACD历史
 
 ALL_STOCKS_PATH = os.path.join(BASE, "all_stocks.json")
 ALL_LOCK = threading.Lock()
@@ -1163,21 +1430,50 @@ def _resonance(klines, closes, p1, p2, cidx, tf):
     return tags, score
 
 
+def _aggregate_weekly(day_klines, now):
+    """将已收盘日线在本地聚合为周线, 不额外请求行情接口。"""
+    out, cur_key = [], None
+    for bar in day_klines:
+        label = str(bar[0])[:10]
+        try:
+            key = datetime.strptime(label, "%Y-%m-%d").isocalendar()[:2]
+        except ValueError:
+            continue
+        if key != cur_key:
+            out.append([label, bar[1], bar[2], bar[3], bar[4], bar[5]])
+            cur_key = key
+        else:
+            last = out[-1]
+            last[2] = bar[2]
+            last[3] = max(last[3], bar[3])
+            last[4] = min(last[4], bar[4])
+            last[5] += bar[5]
+    while out and not bar_complete("week", out[-1][0], now):
+        out.pop()
+    return out
+
+
 def _scan_one_divs(stock, now):
-    """扫描单只股票的日线底背离, 只保留最近 DIV_RECENT 周期内成立的信号"""
+    """扫描日线及本地聚合周线底背离, 每只股票只请求一次日线。"""
     code = stock["code"]
     rows = []
-    for tf, tf_name in (("day", "日线"),):
-        try:
-            klines = fetch_kline_scan(code, tf, DIV_KLINE_N)
-        except Exception:
-            continue
-        if len(klines) < 160:   # 100周期窗口 + EMA预热下限
+    try:
+        day_klines = fetch_kline_scan(code, "day", DIV_KLINE_N)
+    except Exception:
+        return rows
+    if len(day_klines) < 160:
+        return rows
+    weekly_klines = fetch_weekly_preferred(code, day_klines, now, DIV_KLINE_N)
+    for tf, tf_name, klines in (("day", "日线", day_klines),
+                                 ("week", "周线", weekly_klines)):
+        # 周线由约800根日线聚合, 节假日会使周根数略少; MACD预热+100周窗口至少120根。
+        min_bars = 160 if tf == "day" else 120
+        if len(klines) < min_bars:
             continue
         last = len(klines) - 1
         if not bar_complete(tf, klines[last][0], now):   # 剔除未收盘K线
             last -= 1
-            if last < 160:
+            if last + 1 < min_bars:
                 continue
         bars = [(k[0], k[2]) for k in klines[:last + 1]]  # (日期, 收盘价)
         dif, _, _ = calc_macd([c for _, c in bars])
@@ -1196,16 +1492,19 @@ def _scan_one_divs(stock, now):
             # 共振标签与加权分(纯本地计算)
             tags, score = _resonance(klines[:last + 1], closes, d["p1"], p2, cidx, tf)
             # 元标签模型质量分(只用确认日及之前数据, 无未来函数);
-            # ctx: 指数严格对齐 + 当日情绪中性填充, 全市场扫描逐股查行业
-            # 动量过重, 线上置0(训练侧保留完整 ind_mom)
+            # 周线信号使用本地聚合后的指数周线对齐; 周线分沿用日线训练模型,
+            # 后续积累周线样本后再做周期专属校准。
             ml_score = None
+            model_idx = _index_bars()
+            if tf == "week":
+                model_idx = _aggregate_weekly(model_idx, now)
             feats = ml_model.build_features(klines[:last + 1], {
                 "date1": bars[d["p1"]][0], "date2": bars[d["p2"]][0],
                 "price1": d["c1"], "price2": d["c2"],
                 "dif1": d["d1"], "dif2": d["d2"],
                 "score": score, "tags": ",".join(tags),
                 "confirm": bars[cidx][0], "confirm_close": closes[cidx],
-            }, ctx={"idx": _index_bars(), "mood": _today_mood(),
+            }, ctx={"idx": model_idx, "mood": _today_mood(),
                     "ind_mom": 0.0})
             if feats is not None:
                 ml_score = ml_model.model_score(feats)
@@ -1258,6 +1557,7 @@ def _run_full_scan(scan_date):
     with DIV_LOCK:
         DIV_SCAN.update(scanning=True, done=0, total=0)
     try:
+        _reset_week_direct_state()
         stocks = fetch_all_stocks()
         with DIV_LOCK:
             DIV_SCAN["total"] = len(stocks) * 2
@@ -1921,6 +2221,13 @@ class Handler(BaseHTTPRequestHandler):
             code = q.get("code", [""])[0]
             tf = q.get("tf", ["day"])[0]
             self._json(get_etf_share_history(code, tf))
+        elif u.path == "/api/radar":
+            # 手机选股雷达: 已确认底背离 + 共振分/模型分 + 实时行情
+            with RADAR_LOCK:
+                rows = list(RADAR_ROWS)
+                ts = RADAR_TS
+            self._json({"ts": ts, "interval_sec": RADAR_SEC,
+                        "rows": rows, "count": len(rows)})
         elif u.path == "/api/divergences":
             with CFG_LOCK:
                 watch_codes = {s.get("code") for s in load_cfg().get("stocks", [])}
@@ -2291,6 +2598,7 @@ def main():
     threading.Thread(target=_zt_scanner, daemon=True).start()  # 每日15:20涨停池扫描(短线策略数据源)
     threading.Thread(target=_pick_track_loop, daemon=True).start()  # 每日17:30选股成绩回填
     threading.Thread(target=_intraday_scanner, daemon=True).start()  # 盘中60分钟背离预览
+    threading.Thread(target=_radar_loop, daemon=True).start()  # 手机选股雷达15分钟刷新
     threading.Thread(target=_macro_loop, daemon=True).start()  # 宏观数据每日增量更新(通胀+美债)
     print(f"自选管理 Web UI 已启动: http://{'localhost' if host in ('127.0.0.1', 'localhost') else host}:{port} (绑定 {host})")
     srv.serve_forever()

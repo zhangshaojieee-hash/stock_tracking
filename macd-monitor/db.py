@@ -34,9 +34,6 @@ CREATE TABLE IF NOT EXISTS div_signal(
 CREATE INDEX IF NOT EXISTS idx_div_confirm ON div_signal(confirm);
 CREATE INDEX IF NOT EXISTS idx_div_scan_last ON div_signal(scan_last);
 CREATE INDEX IF NOT EXISTS idx_div_confirm_tf ON div_signal(confirm DESC, tf);
-CREATE INDEX IF NOT EXISTS idx_sig_track_fwd20
-  ON signal_track(fwd20) WHERE fwd20 IS NOT NULL;
-
 -- 信号跟踪: 确认日收盘后N个交易日收益%(自confirm_close), 供复盘统计
 CREATE TABLE IF NOT EXISTS signal_track(
   signal_id INTEGER PRIMARY KEY REFERENCES div_signal(id) ON DELETE CASCADE,
@@ -44,6 +41,8 @@ CREATE TABLE IF NOT EXISTS signal_track(
   upd TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_track_upd ON signal_track(upd);
+CREATE INDEX IF NOT EXISTS idx_sig_track_fwd20
+  ON signal_track(fwd20) WHERE fwd20 IS NOT NULL;
 
 -- AI选股结果: 每个选股日(pick_date)一组, rank 1-10; source: ai=deepseek精选 / model=模型分降级
 CREATE TABLE IF NOT EXISTS ai_pick(
@@ -537,7 +536,7 @@ def stats():
         span = c.execute("SELECT MIN(confirm), MAX(confirm) FROM div_signal").fetchone()
         out = {"total": total, "from": span[0], "to": span[1],
                "overall": _agg(c, "1=1", ())}
-        # 分层: 周期(只列有样本的周期; 周线已停扫, 存量数据仍可展示)
+        # 分层: 周期(只列有样本的周期; 周线由日线本地聚合扫描)
         out["by_tf"] = []
         for tf, name in (("day", "日线"), ("week", "周线")):
             a = _agg(c, "s.tf=?", (tf,))
@@ -603,23 +602,24 @@ def kscan_full_ts(code, tf):
     return float(r[0]) if r and r[0] else 0.0
 
 
-def kscan_save(code, tf, bars):
-    """写入一段K线(同label以新数据覆盖), 并记录本次全量刷新时间戳"""
+def kscan_save(code, tf, bars, full=True):
+    """合并写入K线; full=False仅更新数据, 不重置全量校正计时器."""
     with conn() as c:
         c.executemany(
             """INSERT OR REPLACE INTO kline_scan_cache(code,tf,label,o,c,h,l,v)
                VALUES(?,?,?,?,?,?,?,?)""",
             [(code, tf, b[0], b[1], b[2], b[3], b[4], b[5]) for b in bars])
-        c.execute(
-            """INSERT INTO kline_scan_meta(code,tf,full_date,full_ts)
-               VALUES(?,?,date('now','localtime'),?)
-               ON CONFLICT(code,tf) DO UPDATE SET
-                 full_date=excluded.full_date, full_ts=excluded.full_ts""",
-            (code, tf, time.time()))
+        if full:
+            c.execute(
+                """INSERT INTO kline_scan_meta(code,tf,full_date,full_ts)
+                   VALUES(?,?,date('now','localtime'),?)
+                   ON CONFLICT(code,tf) DO UPDATE SET
+                     full_date=excluded.full_date, full_ts=excluded.full_ts""",
+                (code, tf, time.time()))
 
 
-def kscan_prune(days=400):
-    """修剪过期K线缓存(周维护调用)"""
+def kscan_prune(days=1200):
+    """修剪过期K线缓存(保留足够日线生成周线MACD历史)"""
     with conn() as c:
         c.execute("DELETE FROM kline_scan_cache WHERE label < date('now', ?)",
                   (f"-{days} day",))

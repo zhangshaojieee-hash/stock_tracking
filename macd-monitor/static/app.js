@@ -51,7 +51,7 @@ async function submitLogin() {
     localStorage.setItem('auth_token', token);
     document.getElementById('loginBox').style.display = 'none';
     // 重新拉取所有数据(loadWatch内部会重建SSE连接)
-    loadIdxList(); loadEtfList(); loadWatch(); loadDivs(); loadIntraday(); loadResonance(); refreshQuotes(); renderOverview();
+    loadIdxList(); loadEtfList(); loadWatch(); loadDivs(); loadRadar(); loadIntraday(); loadResonance(); refreshQuotes(); renderOverview();
   } catch (e) {
     err.textContent = '网络错误, 请重试';
   }
@@ -107,10 +107,15 @@ function setTheme(mode) {
 
 /* ================= 视图路由(侧边栏导航) ================= */
 let curView = '';
-const VIEWS = ['overview', 'chart', 'div', 'ai', 'macro', 'sys'];
+let viewHistory = [];
+const VIEWS = ['overview', 'radar', 'chart', 'div', 'ai', 'macro', 'sys'];
 
-function showView(viewId) {
+function showView(viewId, fromBack = false) {
   if (!VIEWS.includes(viewId)) viewId = 'overview';
+  if (curView && curView !== viewId && !fromBack) {
+    viewHistory.push(curView);
+    if (viewHistory.length > 20) viewHistory.shift();
+  }
   curView = viewId;
   document.querySelectorAll('.view').forEach(v =>
     v.classList.toggle('active', v.id === 'view-' + viewId));
@@ -120,6 +125,8 @@ function showView(viewId) {
   stopSysTimer();
   if (viewId === 'overview') {
     renderOverview();
+  } else if (viewId === 'radar') {
+    loadRadar();
   } else if (viewId === 'chart') {
     /* 由隐藏变可见: 重新测量列表分页 + 重绘图表(隐藏时画布为0×0) */
     etfPage.size = 0;
@@ -138,6 +145,26 @@ function showView(viewId) {
   }
   try { localStorage.setItem('last_view', viewId); } catch (e) { /* 忽略 */ }
   window.scrollTo(0, 0);
+  updateBrandControl();
+}
+
+function updateBrandControl() {
+  const control = document.getElementById('brandControl');
+  if (!control) return;
+  const canGoBack = viewHistory.length > 0;
+  control.classList.toggle('back-mode', canGoBack);
+  control.setAttribute('aria-label', canGoBack ? '返回上一页' : 'MACD 监控首页');
+  control.setAttribute('title', canGoBack ? '返回上一页' : 'MACD 监控首页');
+}
+
+function selectSection(viewId) {
+  viewHistory = [];
+  showView(viewId, true);
+}
+
+function goBackView() {
+  const previous = viewHistory.pop();
+  if (previous) showView(previous, true);
 }
 
 /* 跨视图打开标的: 跳到图表分析视图展示K线 */
@@ -671,6 +698,72 @@ let es = null;
 let sseOk = false;
 let sseLastCodes = '';
 let intradayMap = {};   // code -> 最近一轮盘中预览信号
+let radarAll = [];
+let radarFiltered = [];
+
+function applyRadarFilters() {
+  const tf = document.getElementById('radarTf')?.value || '';
+  const priority = document.getElementById('radarPriority')?.value || '';
+  const minRes = Number(document.getElementById('radarRes')?.value || 0);
+  const minTfRes = Number(document.getElementById('radarTfRes')?.value || 0);
+  const q = (document.getElementById('radarQ')?.value || '').trim().toLowerCase();
+  radarFiltered = radarAll.filter(r =>
+    (!tf || r.tf === tf) &&
+    (!priority || r.radar_priority === priority) &&
+    (r.score || 0) >= minRes &&
+    (r.resonance_count || 0) >= minTfRes &&
+    (!q || String(r.name || '').toLowerCase().includes(q) || String(r.code || '').includes(q)));
+  renderRadar();
+}
+
+function renderRadar() {
+  const box = document.getElementById('radarList');
+  if (!box) return;
+  const summary = document.getElementById('radarSummary');
+  if (summary) summary.textContent = `${radarFiltered.length} / ${radarAll.length} 个候选`;
+  if (!radarFiltered.length) {
+    box.innerHTML = '<div class="empty">暂无符合条件的候选</div>';
+    return;
+  }
+  const tfName = {day: '日线', week: '周线'};
+  box.innerHTML = radarFiltered.map(r => {
+    const p = r.price_now == null ? '--' : r.price_now.toFixed(2);
+    const chg = r.chg_pct == null ? '--' : `<span class="${pctClass(r.chg_pct)}">${r.chg_pct > 0 ? '+' : ''}${r.chg_pct.toFixed(2)}%</span>`;
+    const ml = r.ml_score == null ? '模型未训练' : `模型 ${r.ml_score.toFixed(0)}`;
+    const res = `共振 ${r.score || 0}/9`;
+    const tags = (r.tags || '').split(',').filter(Boolean).slice(0, 3).map(t =>
+      `<span class="tagb">${TAG_LABELS[t] || t}</span>`).join('');
+    const multi = r.multi_tf && r.multi_tf.length ? `<span class="radar-multi">${r.multi_tf.length}周期共振</span>` : '<span class="radar-multi muted">暂无多周期共振</span>';
+    return `<button class="radar-row" onclick="viewRadarRow(${radarFiltered.indexOf(r)})">
+      <span class="radar-main"><b>${esc(r.name)}</b><small>${r.code} · ${tfName[r.tf] || r.tf} · 确认 ${r.confirm || '--'}</small></span>
+      <span class="radar-price"><b>${p}</b><small>${chg}</small></span>
+      <span class="radar-score"><b>${r.ml_score == null ? res : `模型 ${r.ml_score.toFixed(0)}`}</b><small>${ml} · ${res}</small>${multi}${tags}</span>
+    </button>`;
+  }).join('');
+}
+
+async function loadRadar() {
+  try {
+    const r = await apiFetch('/api/radar');
+    const d = await r.json();
+    radarAll = d.rows || [];
+    const el = document.getElementById('radarUpd');
+    if (el) el.textContent = d.ts ? `更新 ${new Date(d.ts * 1000).toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'})}` : '等待扫描';
+    applyRadarFilters();
+  } catch (e) { /* 下轮重试 */ }
+}
+
+function setRadar(rows, ts) {
+  radarAll = rows || [];
+  const el = document.getElementById('radarUpd');
+  if (el && ts) el.textContent = `更新 ${new Date(ts * 1000).toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'})}`;
+  applyRadarFilters();
+}
+
+function viewRadarRow(i) {
+  const r = radarFiltered[i];
+  if (r) { openStockInChart(r.name, r.code, `${r.tf === 'day' ? '日线' : '周线'}底背离`); switchTf(r.tf); }
+}
 
 function sseCodes() {
   const codes = [];
@@ -717,6 +810,8 @@ function handleSSE(ev) {
     setIntraday(ev.data || []);
   } else if (ev.type === 'resonance') {
     setResonance(ev.data || []);
+  } else if (ev.type === 'radar') {
+    setRadar(ev.data || [], ev.ts);
   }
 }
 
@@ -1837,9 +1932,9 @@ applyTheme(localStorage.getItem('theme') || 'auto');  // 补一次主题下的�
     });
     const st = await r.json();
     if (st.enabled && !st.ok) showLogin(true);
-    else { loadIdxList(); loadEtfList(); loadWatch(); loadDivs(); loadIntraday(); loadResonance(); }
+    else { loadIdxList(); loadEtfList(); loadWatch(); loadDivs(); loadRadar(); loadIntraday(); loadResonance(); }
   } catch (e) {
-    loadIdxList(); loadEtfList(); loadWatch(); loadDivs(); loadIntraday(); loadResonance();
+    loadIdxList(); loadEtfList(); loadWatch(); loadDivs(); loadRadar(); loadIntraday(); loadResonance();
   }
 })();
 /* SSE连接时行情实时推送, 断开时回退5秒轮询; 低频轮询兜底主力资金流等SSE未覆盖字段 */

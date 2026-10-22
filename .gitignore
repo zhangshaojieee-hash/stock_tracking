@@ -22,3 +22,14 @@ __pycache__/
 # 模型版本快照与AUC记录(重训运行时产物, 不入库)
 macd-monitor/models/
 macd-monitor/last_train_auc.txt
+# 本机运行日志、临时状态和 Tunnel 地址
+*.log
+cloudflare-url.txt
+macd-monitor/monitor_heartbeat
+macd-monitor/webui-runtime-error.log
+macd-monitor/webui-runtime.log
+macd-monitor/webui.err.log
+macd-monitor/webui.out.log
+macd-monitor/monitor.err.log
+macd-monitor/monitor.out.log
+macd-monitor/model.json.bad-*
