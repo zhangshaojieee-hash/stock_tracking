@@ -15,7 +15,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
@@ -830,12 +830,20 @@ def _week_key(label):
     return datetime.strptime(str(label)[:10], "%Y-%m-%d").date().isocalendar()[:2]
 
 
+def _canonical_week_label(label, local_labels=None):
+    """返回原作者口径的周标签：该 ISO 周首个交易日，缺失时回退到周一。"""
+    key = _week_key(label)
+    if local_labels and key in local_labels:
+        return local_labels[key]
+    return date.fromisocalendar(key[0], key[1], 1).isoformat()
+
+
 def _normalize_direct_week_labels(direct, local):
     """保留直接周线OHLC, 仅把标签映射到系统已有的周初日期口径。"""
     local_labels = {_week_key(row[0]): row[0] for row in local}
     for row in direct:
         try:
-            row[0] = local_labels.get(_week_key(row[0]), row[0])
+            row[0] = _canonical_week_label(row[0], local_labels)
         except (TypeError, ValueError):
             continue
     return direct
@@ -851,7 +859,7 @@ def _merge_weekly_bars(cached, fresh, local, n):
         except (TypeError, ValueError):
             continue
         item = list(row)
-        item[0] = local_labels.get(key, item[0])
+        item[0] = _canonical_week_label(item[0], local_labels)
         merged[key] = item
     return [merged[key] for key in sorted(merged)[-n:]]
 
@@ -886,7 +894,8 @@ def fetch_weekly_preferred(code, day_klines, now=None, n=800):
         merged = _merge_weekly_bars(cached, direct, local, n)
         if len(merged) >= 120:
             try:
-                db.kscan_save(code, "week", direct, full=(request_n == n))
+                # 写库必须使用与返回结果相同的周初日期标签，避免缓存再次混入周五标签。
+                db.kscan_save(code, "week", merged, full=(request_n == n))
             except Exception:
                 pass
             return merged

@@ -33,3 +33,4 @@ macd-monitor/webui.out.log
 macd-monitor/monitor.err.log
 macd-monitor/monitor.out.log
 macd-monitor/model.json.bad-*
+macd-monitor/data.db.pre-week-date-fix-*
