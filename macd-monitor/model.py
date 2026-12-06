@@ -21,6 +21,8 @@ import os
 import re
 from bisect import bisect_right
 
+import quant_kit as qk
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE, "model.json")
 DAY_MODEL_PATH = os.path.join(BASE, "model_day.json")
@@ -83,6 +85,26 @@ def expand_features(feat):
     for a, b in INTERACTIONS:
         vals.append(float(feat[a]) * float(feat[b]))
     return vals
+
+
+def cross_section_rank(feat_rows):
+    """同日横截面 Rank 标准化, 缓解牛熊切换期线性截距漂移。
+
+    feat_rows: [{feature: value}, ...]; 返回附加 *_rank 字段的新列表。
+    训练脚本可在进入模型前调用; 线上纯 Python 打分接口保持向后兼容。
+    """
+    if not feat_rows:
+        return []
+    cols = {f: [float(row.get(f, 0.0) or 0.0) for row in feat_rows]
+            for f in FEATURES}
+    ranks = {f: qk.rank_values(cols[f]) for f in FEATURES}
+    out = []
+    for i, row in enumerate(feat_rows):
+        new_row = dict(row)
+        for f in FEATURES:
+            new_row[f"{f}_rank"] = ranks[f][i]
+        out.append(new_row)
+    return out
 
 
 # ---------------- 技术指标(纯Python, 只依赖历史) ----------------

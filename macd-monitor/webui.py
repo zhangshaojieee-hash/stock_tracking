@@ -38,6 +38,7 @@ import net
 import obs
 import zt
 import stock_profile
+import quant_kit as qk
 from net import robust_get, fetch_quotes_any
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -1796,11 +1797,14 @@ def fetch_all_stocks():
             sym = x.get("symbol", "")
             if sym[:2] not in ("sh", "sz"):   # 剔除北交所
                 continue
+            name = x.get("name", "") or ""
+            if "ST" in name.upper():          # ST/*ST/S*ST 硬过滤
+                continue
             try:
                 price = float(x.get("trade") or 0) or None
             except (TypeError, ValueError):
                 price = None
-            out.append({"code": sym, "name": x.get("name", ""), "price": price})
+            out.append({"code": sym, "name": name, "price": price})
         if len(r) < 100:
             break
         page += 1
@@ -1829,9 +1833,13 @@ TAG_LABELS = {
     "kdj_gold": "KDJ金叉",      # 低点至确认日间K上穿D
     "week_align": "周线同向",    # (日线信号)周线DIF零轴下方上行
     "vol_engulf": "放量反包",    # 确认日阳线吞没前根实体且放量
+    "obv_up": "OBV抬升",         # 能量潮近5根上行, 资金累计承接改善
+    "cmf_pos": "CMF净流入",      # 蔡金资金流量为正
+    "vwap_reclaim": "VWAP收复",  # 收盘站回累计成交均价
 }
 TAG_WEIGHTS = {"vol_shrink": 2, "ma_hold": 2, "rsi_repair": 1,
-              "kdj_gold": 1, "week_align": 2, "vol_engulf": 1}
+              "kdj_gold": 1, "week_align": 2, "vol_engulf": 1,
+              "obv_up": 1, "cmf_pos": 1, "vwap_reclaim": 1}
 
 
 def _sma(vals, n):
@@ -1931,6 +1939,15 @@ def _resonance(klines, closes, p1, p2, cidx, tf):
         po, pc = klines[cidx - 1][1], klines[cidx - 1][2]
         if c > o and o <= pc and c >= po and vols[cidx] > vols[cidx - 1]:
             tags.append("vol_engulf")
+    # 资金承接: OBV 抬升 / CMF 净流入 / 收盘收复 VWAP
+    obv = qk.obv(klines[:cidx + 1])
+    if len(obv) >= 6 and obv[-1] > obv[-6]:
+        tags.append("obv_up")
+    if qk.cmf(klines[:cidx + 1]) > 0:
+        tags.append("cmf_pos")
+    vwap_now = qk.vwap(klines[:cidx + 1])
+    if vwap_now > 0 and closes[cidx] > vwap_now:
+        tags.append("vwap_reclaim")
     score = sum(TAG_WEIGHTS.get(t, 0) for t in tags)
     return tags, score
 
@@ -1958,6 +1975,21 @@ def _aggregate_weekly(day_klines, now):
     return out
 
 
+def _industry_momentum(code):
+    """个股所属行业当日涨停股平均涨幅; 资料缓存缺失时回退 0, 不引入网络请求。"""
+    try:
+        prof = db.stock_profiles([code]).get(code) or {}
+        industry = prof.get("industry")
+        if not industry:
+            return 0.0
+        _, rows = db.zt_pool_rows()
+        vals = [r["pct"] for r in rows
+                if r.get("hybk") == industry and r.get("pct") is not None]
+        return sum(vals) / len(vals) if vals else 0.0
+    except Exception:
+        return 0.0
+
+
 def _scan_one_divs(stock, now):
     """扫描日线及本地聚合周线底背离, 每只股票只请求一次日线。"""
     code = stock["code"]
@@ -1965,6 +1997,9 @@ def _scan_one_divs(stock, now):
     try:
         day_klines = fetch_kline_scan(code, "day", DIV_KLINE_N)
     except Exception:
+        return rows
+    reason = qk.universe_reason(stock, day_klines)
+    if reason:
         return rows
     if len(day_klines) < 160:
         return rows
@@ -1999,9 +2034,28 @@ def _scan_one_divs(stock, now):
                 "dif1": d["d1"], "dif2": d["d2"],
                 "score": score, "tags": ",".join(tags),
                 "confirm": bars[cidx][0], "confirm_close": closes[cidx],
-            }, ctx={"idx": model_idx, "mood": mood, "ind_mom": 0.0})
+            }, ctx={"idx": model_idx, "mood": mood,
+                    "ind_mom": _industry_momentum(code)})
             if feats is not None:
                 ml_score = ml_model.model_score_for_tf(feats, tf)
+
+            bench_closes = [k[2] for k in model_idx]
+            ohlc = klines[:last + 1]
+            atr_value = qk.atr(ohlc)
+            entry = closes[cidx]
+            low2 = ohlc[d["p2"]][4]
+            stop = low2 - qk.ATR_STOP_MULT * atr_value
+            highs = [k[3] for k in ohlc]
+            target = qk.resistance(highs, cidx) or entry * 1.15
+            rr = qk.risk_reward(entry, stop, target)
+            regime_ok = qk.regime_allows_left(bench_closes,
+                                              (mood or {}).get("stage"))
+            rs = qk.rs_slope(closes, bench_closes)
+            structure_ok = (qk.valid_bounce(ohlc, d["p1"], d["p2"], atr_value,
+                                            d["d1"], d["d2"])
+                            and qk.breakout_confirmed(ohlc, cidx))
+            if rr < qk.RR_MIN or not regime_ok or not structure_ok:
+                return None
 
             def _chg(n):
                 j = d["p2"] + n
@@ -2018,6 +2072,9 @@ def _scan_one_divs(stock, now):
                 "confirm": bars[cidx][0], "confirm_close": closes[cidx],
                 "score": score, "tags": ",".join(tags), "ml_score": ml_score,
                 "lag": lag,
+                "stop": round(stop, 3), "target": round(target, 3),
+                "rr": round(rr, 2), "regime_ok": regime_ok,
+                "rs": round(rs, 4), "eligible": True,
             }
 
         detected_by_lag = {}
@@ -2029,15 +2086,18 @@ def _scan_one_divs(stock, now):
 
         # Keep the canonical four-bar result in the existing signal table.
         for detected in detected_by_lag[4]:
-            rows.append(_build_div_row(detected, 4))
+            row = _build_div_row(detected, 4)
+            if row:
+                rows.append(row)
 
         # Earlier independent structures are snapshot-only, so they cannot
         # rewrite the canonical signal or its follow-up tracking data.
         for lag in (2, 3):
             for detected in detected_by_lag[lag]:
                 early = _build_div_row(detected, lag)
-                early["_lag_only"] = True
-                rows.append(early)
+                if early:
+                    early["_lag_only"] = True
+                    rows.append(early)
         time.sleep(0.05)   # 轻微限速, 避免触发行情接口WAF
     return rows
 
@@ -2324,15 +2384,18 @@ def _zt_day_for_pick():
 
 
 def _ai_candidates(cands_rows):
-    """候选构造: 涨停池按短线动能分取前AI_CAND_N, 附extra结构字段"""
+    """候选构造: 涨停池按短线动能分取前AI_CAND_N; 一字板/烂板/尾盘板不占实盘名额。"""
     out = []
     for r in cands_rows[:AI_CAND_N]:
+        if not r.get("tradable", True):
+            continue
         c = {
             "code": r["code"], "name": r["name"], "price": r["price"],
             "score": r["score"], "tags": r["tags"],
             "extra": {k: r[k] for k in
                       ("pct", "ltsz", "hs", "lbc", "fbt", "zbc",
-                       "days", "ct", "hybk", "fund")
+                       "days", "ct", "hybk", "fund", "board_type",
+                       "seal_to_amount", "hard_block")
                       if k in r},
         }
         c["extra"]["seal"] = (round(r["fund"] / r["ltsz"] * 100, 2)
@@ -2483,6 +2546,14 @@ def run_ai_pick():
             return False, "无可用涨停池数据(非交易日或接口异常)"
         cands = _ai_candidates(pool_rows)
         _fin_fill(cands)          # 注入现金转化率(利润含金量/排雷参考, 库缓存7天)
+        cands = [c for c in cands
+                 if not (c["extra"].get("eps") is not None and c["extra"]["eps"] <= 0)
+                 and not (c["extra"].get("ocf_ps") is not None and c["extra"]["ocf_ps"] < 0)]
+        weak_mood = bool(mood and mood.get("stage") in qk.WEAK_STAGES)
+        max_picks = 2 if weak_mood else AI_TOP_N
+        for c in cands:
+            c["extra"]["position_cap"] = qk.position_cap(
+                mood.get("stage") if mood else None)
         ai = _ai_cfg()
         key = ai.get("api_key", "")
         model = ai.get("model") or DS_DEFAULT_MODEL
@@ -2504,12 +2575,12 @@ def run_ai_pick():
                 msg = f"AI调用失败({e!r}), 已降级为动能分Top10; "
         else:
             msg = "未配置API Key, 使用动能分Top10; "
-        # AI结果不足10只时用候选池(动能分序)补齐
+        # AI结果不足时用候选池(动能分序)补齐; 冰点/退潮情绪最多保留2只
         picks = picks or []
-        if len(picks) < AI_TOP_N:
+        if len(picks) < max_picks:
             chosen = {p["code"] for p in picks}
             for c in cands:
-                if len(picks) >= AI_TOP_N:
+                if len(picks) >= max_picks:
                     break
                 if c["code"] not in chosen:
                     p = dict(c)
@@ -2518,6 +2589,13 @@ def run_ai_pick():
                     chosen.add(c["code"])
         for p in picks:
             p["source"] = source
+            try:
+                kline = fetch_kline(p["code"], "day", 30)
+                atr_value = qk.atr(kline)
+                p["suggested_shares"] = qk.suggest_position(
+                    500_000, p["price"], atr_value)
+            except Exception:
+                p["suggested_shares"] = 0
         db.save_ai_picks(pool_date, picks)
         mood_s = f"情绪{mood['temp']}({mood['stage']})" if mood else ""
         AI_STATE.update(msg=f"{pool_date} 选股完成: {len(picks)}只 ({source}) {mood_s}",
@@ -2598,18 +2676,25 @@ def _pick_track_loop():
                     continue
                 dates = [k[0] for k in klines]
                 closes = [k[2] for k in klines]
+                opens = [k[1] for k in klines]
                 for p in picks:
+                    if "一字通道板" in (p.get("tags") or ""):
+                        continue   # 一字板实盘买不到, 不计入可执行回测
                     if p["pick_date"] not in dates:   # 选股日K线已滚出窗口
                         continue
                     i0 = dates.index(p["pick_date"])
-                    base = p["price"] or closes[i0]
+                    if i0 + 1 >= len(klines):
+                        continue
+                    base = opens[i0 + 1]             # 次日开盘价为真实可执行成本
                     if not base:
                         continue
                     fwd = {}
                     for n in (1, 3, 5):
                         j = i0 + n
-                        fwd[f"fwd{n}"] = (round((closes[j] / base - 1) * 100, 2)
-                                           if j < len(closes) else None)
+        # 扣除往返交易成本+滑点; 收益为收盘相对次日开盘价
+                        raw = (closes[j] / base - 1) if j < len(closes) else None
+                        fwd[f"fwd{n}"] = (round(raw * 100 - qk.ROUND_TRIP_COST_PCT, 2)
+                                           if raw is not None else None)
                     db.update_pick_track(p["pick_date"], p["code"], fwd)
                 time.sleep(0.1)   # 轻微限速
             # 休眠到明日17:30

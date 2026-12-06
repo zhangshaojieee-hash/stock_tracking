@@ -13,6 +13,7 @@ import time
 import requests
 
 import obs
+import quant_kit as qk
 
 ZT_API = "https://push2ex.eastmoney.com/getTopicZTPool"
 ZB_API = "https://push2ex.eastmoney.com/getTopicZBPool"
@@ -60,6 +61,7 @@ def _norm(r):
     ltsz = (r.get("ltsz") or 0) / 1e8     # 亿
     fund = (r.get("fund") or 0) / 1e8     # 亿
     zttj = r.get("zttj") or {}
+    amount = (r.get("amount") or 0) / 1e8
     return {
         "code": code, "name": (r.get("n") or "").replace(" ", ""),
         "price": (r.get("p") or 0) / 1000, "pct": r.get("zdp"),
@@ -68,8 +70,9 @@ def _norm(r):
         "fbt_s": f"{hhmm // 100:02d}:{hhmm % 100:02d}",
         "zbc": int(r.get("zbc") or 0), "hybk": r.get("hybk") or "",
         "days": int(zttj.get("days") or 0), "ct": int(zttj.get("ct") or 0),
-        "fund": round(fund, 2),
+        "fund": round(fund, 2), "amount": round(amount, 2),
         "seal": round(fund / ltsz * 100, 2) if ltsz > 0 else 0,  # 封单/流通市值%
+        "seal_to_amount": round(fund / amount, 3) if amount > 0 else None,
     }
 
 
@@ -182,6 +185,15 @@ def score_pool(day):
         s += 8 if c >= 3 else 4 if c == 2 else 0
         r["score"] = round(min(100, s))
         r["sec_n"] = c
+        one_word = r["hs"] < qk.ONE_WORD_BOARD_MAX_TURNOVER and t <= 930
+        hard_block = []
+        if r["zbc"] >= 2:
+            hard_block.append("烂板")
+        if t >= 1400:
+            hard_block.append("尾盘板")
+        r["board_type"] = "one_word" if one_word else "turnover"
+        r["tradable"] = not one_word and not hard_block
+        r["hard_block"] = ",".join(hard_block)
         # 标签
         tags = []
         if r["lbc"] >= 2:
@@ -190,8 +202,12 @@ def score_pool(day):
             tags.append("首板")
         if r["days"] and r["ct"] and r["ct"] < r["days"]:
             tags.append(f"{r['days']}天{r['ct']}板")
-        if t <= 930:
-            tags.append("一字")
+        if one_word:
+            tags.append("一字通道板")
+        else:
+            tags.append("换手实体")
+        if t <= 930 and not one_word:
+            tags.append("早封")
         elif t <= 1000:
             tags.append("早封")
         elif t >= 1400:

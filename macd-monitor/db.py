@@ -659,8 +659,9 @@ def ai_picks_latest():
 
 
 def pending_pick_track(limit=200):
-    """待回填成绩的选股: 选股日之后已有新K线 且 fwd尚未全部就绪"""
-    q = """SELECT p.pick_date, p.code, p.price
+    """待回填成绩的选股: 选股日之后已有新K线 且 fwd尚未全部就绪。
+    tags 用于剔除一字通道板等实盘买不到、不进入可执行回测的样本。"""
+    q = """SELECT p.pick_date, p.code, p.price, p.tags
            FROM ai_pick p LEFT JOIN ai_pick_track t
              ON t.pick_date=p.pick_date AND t.code=p.code
            WHERE p.pick_date >= date('now', '-90 day')
