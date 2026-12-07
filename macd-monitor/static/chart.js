@@ -12,9 +12,16 @@ const KChart = {
   ma: {},            // {5: [...], 10: [...], 20: [...], 60: [...]}
   macd: null,        // {dif: [...], dea: [...], hist: [...]}(与data等长, 前部为null)
   divergences: {bull: [], bear: [], byIndex: {}},
+  crossovers: {golden: [], death: []},
+  entries: [],
+  td: {buy: [], sell: []},
+  show: {signals: true, crossovers: false, td: true, limitUp: true},
   win: null,         // {start, end} 索引窗口
   hover: null,       // {x, y} 鼠标位置
   code: '', tf: 'day',
+  HISTORY_N: 1200,
+  DEFAULT_WINDOW: 120,
+  windowCount: 120,
   MA_COLORS: {5: '#f5a623', 10: '#4a90e2', 20: '#b37feb', 60: '#26a69a'},
   DIF_COLOR: '#e6c217', DEA_COLOR: '#e0559c',
   PAD_R: 56, PAD_B: 20,
@@ -26,16 +33,20 @@ const KChart = {
     this.win = null; this.draw();
     let stale = false;
     try {
-      const r = await apiFetch(`/api/kline?code=${code}&tf=${tf}&n=800`);
+      const r = await apiFetch(`/api/kline?code=${code}&tf=${tf}&n=${this.HISTORY_N}`);
       this.data = await r.json();
       stale = r.headers.get('X-Kline-Stale') === '1';
     } catch (e) { /* 保持空 */ }
     if (this.code !== code || this.tf !== tf) return;  // 已切换
     this.calcMa();
     this.calcMacd();
-    // 默认显示最近 120 根
+    this.calcSignals();
     const n = this.data.length;
-    this.win = {start: Math.max(0, n - 120), end: n - 1};
+    const count = Math.min(n, this.windowCount);
+    this.win = {start: Math.max(0, n - count), end: n - 1};
+    document.querySelectorAll('[data-window]').forEach(button => {
+      button.classList.toggle('active', Number(button.dataset.window) === this.windowCount);
+    });
     this.syncSlider();
     this.draw();
     ShareChart.draw();  // K线就绪后重绘(份额面板需引用收盘价)
@@ -151,6 +162,37 @@ const KChart = {
       }
     }
     this.divergences = {bull, bear, byIndex};
+  },
+
+  calcSignals() {
+    const golden = [], death = [], buy = [], sell = [];
+    let buyCount = 0, sellCount = 0;
+    for (let i = 0; i < this.data.length; i++) {
+      const r = this.data[i];
+      if (i >= 4) {
+        buyCount = r[2] < this.data[i - 4][2] ? buyCount + 1 : 0;
+        sellCount = r[2] > this.data[i - 4][2] ? sellCount + 1 : 0;
+        if (buyCount >= 1 && buyCount <= 9) buy.push({i, n: buyCount});
+        if (sellCount >= 1 && sellCount <= 9) sell.push({i, n: sellCount});
+        if (buyCount >= 9) buyCount = 9;
+        if (sellCount >= 9) sellCount = 9;
+      }
+      if (i > 0 && this.macd.dif[i] != null && this.macd.dea[i] != null &&
+          this.macd.dif[i - 1] != null && this.macd.dea[i - 1] != null) {
+        if (this.macd.dif[i - 1] <= this.macd.dea[i - 1] && this.macd.dif[i] > this.macd.dea[i]) golden.push(i);
+        if (this.macd.dif[i - 1] >= this.macd.dea[i - 1] && this.macd.dif[i] < this.macd.dea[i]) death.push(i);
+      }
+    }
+    this.crossovers = {golden, death};
+    this.td = {buy, sell};
+  },
+
+  isLimitUp(i) {
+    const r = this.data[i], prev = this.data[i - 1];
+    if (!r || !prev || !prev[2]) return false;
+    const code = String(this.code || '');
+    const pct = /^(4|8|920)/.test(code) ? 0.30 : /^(300|301|688|689)/.test(code) ? 0.20 : 0.10;
+    return Math.round(r[2] * 100) >= Math.round(prev[2] * (1 + pct) * 100);
   },
 
   /* ---------- 双端滑条 ---------- */
@@ -308,7 +350,7 @@ const KChart = {
     rows.forEach((r, i) => {
       const x = xC(i);
       const rising = r[2] >= r[1];
-      const col = rising ? C.up : C.down;
+      const col = this.show.limitUp && this.isLimitUp(i + off) ? '#9b59d0' : (rising ? C.up : C.down);
       // 影线
       ctx.strokeStyle = col; ctx.lineWidth = 1;
       ctx.beginPath();
@@ -394,10 +436,43 @@ const KChart = {
         ctx.fillText(label, xb > plotW - 42 ? xb - 5 : xb + 5, labelY);
         ctx.restore();
       };
-      (this.divergences.bull || []).forEach(item =>
-        drawDivergence(item, '#e05252', '底背离', false));
-      (this.divergences.bear || []).forEach(item =>
-        drawDivergence(item, '#4a78d1', '顶背离', true));
+      if (this.show.signals) {
+        (this.divergences.bull || []).forEach(item =>
+          drawDivergence(item, '#e05252', '底背离', false));
+        (this.divergences.bear || []).forEach(item =>
+          drawDivergence(item, '#4a78d1', '顶背离', true));
+      }
+      if (this.show.crossovers) {
+        [[this.crossovers.golden, '#d4aa00', '金'], [this.crossovers.death, '#777', '死']].forEach(([items, color, label]) => {
+          items.forEach(idx => {
+            if (idx < off || idx > this.win.end) return;
+            const x = xC(idx - off);
+            ctx.fillStyle = color; ctx.font = 'bold 9px sans-serif'; ctx.textAlign = 'center';
+            ctx.fillText(label, x, yP(this.data[idx][3]) - 4);
+          });
+        });
+      }
+      if (this.show.td) {
+        [[this.td.buy, '#1ca678', 'low'], [this.td.sell, '#e65d5d', 'high']].forEach(([items, color, side]) => {
+          items.forEach(({i, n}) => {
+            if (i < off || i > this.win.end) return;
+            const x = xC(i - off);
+            const y = yP(side === 'low' ? this.data[i][4] : this.data[i][3]) + (side === 'low' ? 13 : -7);
+            ctx.save();
+            ctx.globalAlpha = n === 9 ? 1 : 0.68;
+            ctx.fillStyle = n === 9 ? '#fff' : color;
+            ctx.font = n === 9 ? 'bold 9px sans-serif' : '8px sans-serif';
+            ctx.textAlign = 'center';
+            if (n === 9) {
+              ctx.beginPath(); ctx.arc(x, y - 3, 7, 0, Math.PI * 2);
+              ctx.fillStyle = color; ctx.fill();
+              ctx.fillStyle = '#fff';
+            }
+            ctx.fillText(String(n), x, y);
+            ctx.restore();
+          });
+        });
+      }
     }
 
     // ---- 十字光标 ----
@@ -456,6 +531,22 @@ const KChart = {
   },
 
   init() {
+    document.querySelectorAll('[data-window]').forEach(button => {
+      button.addEventListener('click', () => {
+        if (!this.data.length) return;
+        this.windowCount = Number(button.dataset.window) || this.DEFAULT_WINDOW;
+        const count = Math.min(this.data.length, this.windowCount);
+        this.win = {start: this.data.length - count, end: this.data.length - 1};
+        document.querySelectorAll('[data-window]').forEach(item => item.classList.toggle('active', item === button));
+        this.syncSlider(); this.draw();
+      });
+    });
+    document.querySelectorAll('[data-chart-layer]').forEach(input => {
+      input.addEventListener('change', () => {
+        this.show[input.dataset.chartLayer] = input.checked;
+        this.draw();
+      });
+    });
     const cv = document.getElementById('kchart');
     cv.addEventListener('mousemove', e => {
       const rect = cv.getBoundingClientRect();

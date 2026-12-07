@@ -28,16 +28,18 @@ for s in sigs:
 
 import webui
 
-# ctx 数据源: 指数K线(本地缓存容灾) + 按确认日取情绪(与扫描/训练同口径);
-# ind_mom 线上统一置0(与全市场扫描一致, 训练侧保留完整行业动量)
+# ctx 数据源: 指数K线按周期对齐; ind_mom 线上统一置0(与扫描/训练同口径)
 IDX_BARS = webui._index_bars()
+IDX_BY_TF = {"day": IDX_BARS}
+if IDX_BARS:
+    IDX_BY_TF["week"] = webui._aggregate_weekly(IDX_BARS, webui.now_cst())
 MOOD_MAP = db.zt_mood_map()
 
 done = skip = 0
 t0 = time.time()
 for gi, ((code, tf), ss) in enumerate(groups.items(), 1):
     try:
-        klines = webui.fetch_model_kline(code, tf, 800)
+        klines = webui.fetch_training_kline(code, tf, 800)
     except Exception:
         skip += len(ss)
         continue
@@ -47,11 +49,11 @@ for gi, ((code, tf), ss) in enumerate(groups.items(), 1):
     updates = []
     for s in ss:
         feats = build_features(klines, s, ctx={
-            "idx": IDX_BARS, "mood": MOOD_MAP.get(s["confirm"]),
+            "idx": IDX_BY_TF.get(tf), "mood": MOOD_MAP.get(s["confirm"]),
             "ind_mom": 0.0})
         if feats is None:
             continue
-        sc = ml_model.model_score(feats)
+        sc = ml_model.model_score_for_tf(feats, tf)
         if sc is not None:
             updates.append((sc, s["id"]))
     if updates:

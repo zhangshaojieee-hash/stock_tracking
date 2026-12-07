@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -105,6 +106,127 @@ CREATE TABLE IF NOT EXISTS kline_scan_meta(
   full_date TEXT, full_ts REAL,
   PRIMARY KEY(code, tf)
 );
+
+-- 研究/回测专用行情: 日线为唯一原始来源, 周线只由研究日线聚合生成;
+-- 不读取或覆盖实时扫描表中的直接周线。
+CREATE TABLE IF NOT EXISTS research_kline(
+  code TEXT NOT NULL, tf TEXT NOT NULL, label TEXT NOT NULL,
+  o REAL NOT NULL, c REAL NOT NULL, h REAL NOT NULL, l REAL NOT NULL, v REAL NOT NULL,
+  PRIMARY KEY(code, tf, label)
+);
+CREATE INDEX IF NOT EXISTS idx_research_kline
+  ON research_kline(code, tf, label DESC);
+
+-- 展示用股票资料缓存: 不参与训练和模型特征，仅用于底背离列表行业/概念展示
+-- primary_business=最新财报主营利润最高的业务, 用作每只股票的唯一代表分类
+CREATE TABLE IF NOT EXISTS stock_profile(
+  code TEXT PRIMARY KEY,
+  industry TEXT DEFAULT '',
+  region TEXT DEFAULT '',
+  concepts TEXT DEFAULT '',
+  primary_concept TEXT DEFAULT '',
+  primary_business TEXT DEFAULT '',
+  fetched_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stock_profile_fetched
+  ON stock_profile(fetched_at);
+
+-- 不可变的底背离扫描快照: 保存扫描当时的完整信号行, 不随后续扫描覆盖
+CREATE TABLE IF NOT EXISTS div_snapshot(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  captured_at REAL NOT NULL,
+  captured_date TEXT NOT NULL,
+  scan_date TEXT NOT NULL,
+  data_asof TEXT NOT NULL,
+  trigger TEXT NOT NULL DEFAULT 'auto',
+  row_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_div_snapshot_captured
+  ON div_snapshot(captured_at DESC);
+CREATE TABLE IF NOT EXISTS div_snapshot_row(
+  snapshot_id INTEGER NOT NULL REFERENCES div_snapshot(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  tf TEXT NOT NULL,
+  date2 TEXT NOT NULL,
+  row_json TEXT NOT NULL,
+  PRIMARY KEY(snapshot_id, code, tf, date2)
+);
+CREATE INDEX IF NOT EXISTS idx_div_snapshot_row_snapshot
+  ON div_snapshot_row(snapshot_id);
+-- 早于默认4根确认的展示版本, 与主信号表和跟踪收益完全隔离
+CREATE TABLE IF NOT EXISTS div_snapshot_lag_row(
+  snapshot_id INTEGER NOT NULL REFERENCES div_snapshot(id) ON DELETE CASCADE,
+  lag INTEGER NOT NULL,
+  code TEXT NOT NULL,
+  tf TEXT NOT NULL,
+  date2 TEXT NOT NULL,
+  row_json TEXT NOT NULL,
+  PRIMARY KEY(snapshot_id, lag, code, tf, date2)
+);
+CREATE INDEX IF NOT EXISTS idx_div_snapshot_lag_row
+  ON div_snapshot_lag_row(snapshot_id, lag);
+
+-- Immutable full-market golden-spoon scan snapshots; independent of div_signal.
+CREATE TABLE IF NOT EXISTS golden_spoon_snapshot(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  captured_at REAL NOT NULL,
+  scan_date TEXT NOT NULL,
+  data_asof TEXT NOT NULL,
+  rule TEXT NOT NULL DEFAULT 'strict',
+  timeframe TEXT NOT NULL DEFAULT 'day',
+  row_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS golden_spoon_snapshot_row(
+  snapshot_id INTEGER NOT NULL REFERENCES golden_spoon_snapshot(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  start_date TEXT NOT NULL,
+  row_json TEXT NOT NULL,
+  PRIMARY KEY(snapshot_id, code, start_date)
+);
+CREATE INDEX IF NOT EXISTS idx_golden_spoon_snapshot_date
+  ON golden_spoon_snapshot(captured_at DESC);
+
+CREATE TABLE IF NOT EXISTS research_build_meta(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  built_at TEXT NOT NULL,
+  rule_version TEXT NOT NULL,
+  source_daily_rows INTEGER NOT NULL,
+  research_daily_rows INTEGER NOT NULL,
+  research_weekly_rows INTEGER NOT NULL,
+  invalid_daily_rows INTEGER NOT NULL,
+  excluded_week_rows INTEGER NOT NULL,
+  code_count INTEGER NOT NULL,
+  source_min TEXT,
+  source_max TEXT
+);
+
+-- RSS资讯缓存与可解释标注: 来源、实体、事件和情绪均保留原始JSON
+CREATE TABLE IF NOT EXISTS news_article(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guid TEXT NOT NULL UNIQUE,
+  dedup_key TEXT,
+  source_rank INTEGER DEFAULT 0,
+  title TEXT NOT NULL,
+  summary TEXT DEFAULT '',
+  content TEXT DEFAULT '',
+  link TEXT DEFAULT '',
+  source TEXT DEFAULT '',
+  published_at TEXT,
+  fetched_at TEXT NOT NULL,
+  tickers TEXT DEFAULT '[]',
+  industries TEXT DEFAULT '[]',
+  event_tags TEXT DEFAULT '[]',
+  sentiment_score REAL,
+  sentiment_label TEXT,
+  sentiment_confidence REAL,
+  source_tier TEXT DEFAULT 'neutral',
+  hour_tier TEXT,
+  hour_label TEXT,
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_news_published ON news_article(published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_news_source ON news_article(source);
+CREATE INDEX IF NOT EXISTS idx_news_sentiment ON news_article(sentiment_label);
 """
 
 
@@ -128,10 +250,68 @@ def _load_json(path, default):
         return default
 
 
+def _news_source_rank(source):
+    """Return a stable priority for choosing one article across sources."""
+    source = str(source or "")
+    if "财联社" in source:
+        return 100
+    if "澎湃" in source:
+        return 90
+    if "新浪" in source:
+        return 80
+    if "东方财富" in source:
+        return 75
+    if "36氪" in source:
+        return 70
+    return 50
+
+
+def _news_dedup_key(title, published_at):
+    """Normalize title and date so syndicated copies share one identity."""
+    normalized = re.sub(r"[\W_]+", "", str(title or "").casefold(), flags=re.UNICODE)
+    if not normalized:
+        return ""
+    day = str(published_at or "")[:10]
+    return f"{day}|{normalized}" if day else normalized
+
+
+def _migrate_news_dedup(c):
+    """Backfill keys and remove old cross-source duplicates once at startup."""
+    rows = c.execute(
+        "SELECT id, title, published_at, source, source_rank FROM news_article "
+        "ORDER BY id"
+    ).fetchall()
+    winners = {}
+    remove_ids = []
+    for row in rows:
+        key = _news_dedup_key(row[1], row[2])
+        rank = max(int(row[4] or 0), _news_source_rank(row[3]))
+        current = winners.get(key)
+        candidate = (rank, row[0])
+        if current is None or candidate > current[0]:
+            if current is not None:
+                remove_ids.append(current[1])
+            winners[key] = (candidate, row[0])
+        else:
+            remove_ids.append(row[0])
+    if remove_ids:
+        c.executemany("DELETE FROM news_article WHERE id=?", ((row_id,) for row_id in remove_ids))
+    for key, (_, row_id) in winners.items():
+        c.execute("UPDATE news_article SET dedup_key=?, source_rank=? WHERE id=?",
+                  (key, _news_source_rank(c.execute(
+                      "SELECT source FROM news_article WHERE id=?", (row_id,)).fetchone()[0]), row_id))
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_news_dedup_key ON news_article(dedup_key)")
+
+
 def init():
     """建表 + 旧JSON一次性导入 + 过期清理(启动时调用一次)"""
     with conn() as c:
         c.executescript(SCHEMA)
+        pcols = {r[1] for r in c.execute("PRAGMA table_info(stock_profile)")}
+        if "primary_concept" not in pcols:
+            c.execute("ALTER TABLE stock_profile ADD COLUMN primary_concept TEXT DEFAULT ''")
+        if "primary_business" not in pcols:
+            c.execute("ALTER TABLE stock_profile ADD COLUMN primary_business TEXT DEFAULT ''")
         # 增量迁移: 模型质量分(元标签模型输出, 0-100, NULL=未打分)
         cols = {r[1] for r in c.execute("PRAGMA table_info(div_signal)")}
         if "ml_score" not in cols:
@@ -140,6 +320,17 @@ def init():
         acols = {r[1] for r in c.execute("PRAGMA table_info(ai_pick)")}
         if "extra" not in acols:
             c.execute("ALTER TABLE ai_pick ADD COLUMN extra TEXT")
+        ncols = {r[1] for r in c.execute("PRAGMA table_info(news_article)")}
+        if "dedup_key" not in ncols:
+            c.execute("ALTER TABLE news_article ADD COLUMN dedup_key TEXT")
+        if "source_rank" not in ncols:
+            c.execute("ALTER TABLE news_article ADD COLUMN source_rank INTEGER DEFAULT 0")
+        gcols = {r[1] for r in c.execute("PRAGMA table_info(golden_spoon_snapshot)")}
+        if "rule" not in gcols:
+            c.execute("ALTER TABLE golden_spoon_snapshot ADD COLUMN rule TEXT NOT NULL DEFAULT 'strict'")
+        if "timeframe" not in gcols:
+            c.execute("ALTER TABLE golden_spoon_snapshot ADD COLUMN timeframe TEXT NOT NULL DEFAULT 'day'")
+        _migrate_news_dedup(c)
     _migrate_legacy()
     prune()
     prune_zt()
@@ -211,6 +402,9 @@ def upsert_signals(rows, scan_date):
     """批量写入一个扫描日的信号(每日扫描完成后调用)"""
     with conn() as c:
         for r in rows:
+            if r.get("_lag_only"):
+                continue
+            r = {k: v for k, v in r.items() if not k.startswith("_")}
             r = {**r, "scan_first": scan_date, "scan_last": scan_date}
             _upsert_signal(c, r)
 
@@ -228,20 +422,235 @@ def last_scan_date():
         return row[0] if row else None
 
 
+def create_div_snapshot(rows, scan_date, data_asof, trigger="auto"):
+    """保存一份不可变的底背离扫描快照, 返回快照ID。
+
+    The default four-bar rows remain the canonical snapshot. Earlier confirmation
+    variants are stored separately so historical signal and tracking tables are
+    never rewritten.
+    """
+    captured_at = time.time()
+    all_rows = [dict(row) for row in (rows or [])]
+    clean = [row for row in all_rows if not row.get("_lag_only")]
+    with conn() as c:
+        cur = c.execute(
+            """INSERT INTO div_snapshot
+               (captured_at, captured_date, scan_date, data_asof, trigger, row_count)
+               VALUES(?,?,?,?,?,?)""",
+            (captured_at, time.strftime("%Y-%m-%d", time.localtime(captured_at)),
+             str(scan_date), str(data_asof), str(trigger), len(clean)))
+        snapshot_id = cur.lastrowid
+        c.executemany(
+            """INSERT OR REPLACE INTO div_snapshot_row
+               (snapshot_id, code, tf, date2, row_json)
+               VALUES(?,?,?,?,?)""",
+            [(snapshot_id, str(row.get("code") or ""), str(row.get("tf") or ""),
+              str(row.get("date2") or ""),
+              json.dumps({k: v for k, v in row.items() if not k.startswith("_")},
+                         ensure_ascii=False))
+             for row in clean
+             if row.get("code") and row.get("tf") and row.get("date2")])
+        lag_rows = []
+        for row in all_rows:
+            variants = list(row.get("_lag_rows") or [])
+            if row.get("_lag_only"):
+                variants.append(row)
+            for variant in variants:
+                lag = int(variant.get("lag") or 0)
+                if lag not in (2, 3) or not row.get("code") or not row.get("tf") or not row.get("date2"):
+                    continue
+                variant_row = {k: v for k, v in variant.items()
+                               if not k.startswith("_")}
+                lag_rows.append((snapshot_id, lag, str(row["code"]), str(row["tf"]),
+                                 str(row["date2"]), json.dumps(variant_row, ensure_ascii=False)))
+        if lag_rows:
+            c.executemany(
+                """INSERT OR REPLACE INTO div_snapshot_lag_row
+                   (snapshot_id, lag, code, tf, date2, row_json)
+                   VALUES(?,?,?,?,?,?)""", lag_rows)
+    return snapshot_id
+
+
+def div_snapshots(limit=60):
+    """返回最近的不可变底背离扫描快照元数据。"""
+    with conn() as c:
+        rows = c.execute(
+            """SELECT id, captured_at, captured_date, scan_date, data_asof,
+                      trigger, row_count
+               FROM div_snapshot ORDER BY captured_at DESC LIMIT ?""",
+            (max(1, min(int(limit or 60), 365)),)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_golden_spoon_snapshot(rows, scan_date, data_asof, rule="strict", timeframe="day"):
+    """Persist an immutable golden-spoon state snapshot without touching other signals."""
+    captured_at = time.time()
+    # Keep insufficient-history rows too; an empty start_date is a valid marker
+    # for a scanned stock without a qualifying event.
+    clean = [dict(row) for row in (rows or []) if row.get("code")]
+    with conn() as c:
+        cur = c.execute(
+            "INSERT INTO golden_spoon_snapshot(captured_at,scan_date,data_asof,rule,timeframe,row_count) VALUES(?,?,?,?,?,?)",
+            (captured_at, str(scan_date), str(data_asof), str(rule), str(timeframe), len(clean)))
+        snapshot_id = cur.lastrowid
+        c.executemany(
+            "INSERT INTO golden_spoon_snapshot_row(snapshot_id,code,start_date,row_json) VALUES(?,?,?,?)",
+            [(snapshot_id, str(row["code"]), str(row.get("start_date") or ""),
+              json.dumps(row, ensure_ascii=False)) for row in clean])
+    return snapshot_id
+
+
+def golden_spoon_snapshots(limit=60, rule=None, timeframe="day"):
+    with conn() as c:
+        query = "SELECT id,captured_at,scan_date,data_asof,rule,timeframe,row_count FROM golden_spoon_snapshot"
+        args = []
+        if rule in ("strict", "wide"):
+            query += " WHERE rule=?"
+            args.append(rule)
+        if timeframe in ("day", "week"):
+            query += " AND timeframe=?" if args else " WHERE timeframe=?"
+            args.append(timeframe)
+        query += " ORDER BY captured_at DESC LIMIT ?"
+        args.append(max(1, min(int(limit or 60), 365)))
+        rows = c.execute(query, args).fetchall()
+    return [dict(row) for row in rows]
+
+
+def golden_spoon_snapshot_rows(snapshot_id):
+    with conn() as c:
+        meta = c.execute(
+            "SELECT id,captured_at,scan_date,data_asof,rule,timeframe,row_count FROM golden_spoon_snapshot WHERE id=?",
+            (int(snapshot_id),)).fetchone()
+        if not meta:
+            return None, []
+        rows = c.execute(
+            "SELECT row_json FROM golden_spoon_snapshot_row WHERE snapshot_id=? ORDER BY code,start_date",
+            (int(snapshot_id),)).fetchall()
+    out = []
+    for row in rows:
+        try:
+            out.append(json.loads(row[0]))
+        except (TypeError, ValueError):
+            continue
+    return dict(meta), out
+
+
+def div_snapshot_rows(snapshot_id, lag=4):
+    """读取指定快照中的信号行；新确认结构只支持2/3/4根。"""
+    lag = int(lag) if str(lag).isdigit() else 4
+    lag = lag if lag in (2, 3, 4) else 4
+    with conn() as c:
+        meta = c.execute(
+            """SELECT id, captured_at, captured_date, scan_date, data_asof,
+                      trigger, row_count
+               FROM div_snapshot WHERE id=?""", (int(snapshot_id),)).fetchone()
+        if not meta:
+            return None, []
+        if lag < 4:
+            rows = c.execute(
+                """SELECT row_json FROM div_snapshot_lag_row
+                   WHERE snapshot_id=? AND lag=?""", (int(snapshot_id), lag)).fetchall()
+            if not rows:
+                rows = c.execute(
+                    "SELECT row_json FROM div_snapshot_row WHERE snapshot_id=?",
+                    (int(snapshot_id),)).fetchall()
+                # Old snapshots predate the lag table. Use cached market labels
+                # to provide a read-only compatibility view without rewriting data.
+                labels_by_key = {}
+                for cached in c.execute(
+                    "SELECT code,tf,label FROM kline_scan_cache "
+                    "WHERE tf IN ('day','week')"
+                ).fetchall():
+                    key = (str(cached["code"]), str(cached["tf"]))
+                    labels_by_key.setdefault(key, []).append(cached["label"])
+                for labels in labels_by_key.values():
+                    labels.sort()
+            else:
+                labels_by_key = {}
+        else:
+            rows = c.execute(
+                "SELECT row_json FROM div_snapshot_row WHERE snapshot_id=?",
+                (int(snapshot_id),)).fetchall()
+            labels_by_key = {}
+    out = []
+    for row in rows:
+        try:
+            item = json.loads(row["row_json"])
+        except (TypeError, ValueError):
+            continue
+        if lag < 4 and not item.get("lag"):
+            key = (str(item.get("code") or ""), str(item.get("tf") or ""))
+            labels = labels_by_key.get(key, [])
+            try:
+                next_index = labels.index(item["date2"]) + lag
+            except (ValueError, KeyError):
+                continue
+            if next_index >= len(labels):
+                continue
+            item["confirm"] = labels[next_index]
+            item["confirm_close"] = None
+        item.pop("confirm_variants", None)
+        item["lag"] = lag
+        item["scan"] = meta["scan_date"]
+        item["snapshot_id"] = meta["id"]
+        out.append(item)
+    return dict(meta), out
+
+
 def div_rows(keep_days=30):
     """表格展示: 最近 keep_days 个扫描日内出现过的信号(按确认日期倒序)"""
     with conn() as c:
         rows = c.execute(
-            """SELECT code, name, price, tf,
-                      CASE tf WHEN 'day' THEN '日线' ELSE '周线' END AS tf_name,
-                      date1, date2, price1, price2,
-                      dif1, dif2, dif_inc, chg3, chg5, confirm, score, tags,
-                      ml_score, scan_last AS scan
-               FROM div_signal
-               WHERE scan_last >= date('now', ?)
-               ORDER BY confirm DESC, code DESC""",
+            """SELECT s.code, s.name, s.price, s.tf,
+                      CASE s.tf WHEN 'day' THEN '日线' ELSE '周线' END AS tf_name,
+                      s.date1, s.date2, s.price1, s.price2,
+                      s.dif1, s.dif2, s.dif_inc, s.chg3, s.chg5,
+                      s.confirm, s.score, s.tags, s.ml_score, s.scan_last AS scan,
+                      COALESCE(p.industry, '') AS industry,
+                      COALESCE(p.region, '') AS region,
+                      COALESCE(p.concepts, '') AS concepts,
+                      COALESCE(p.primary_concept, '') AS primary_concept,
+                      COALESCE(p.primary_business, '') AS primary_business
+               FROM div_signal s
+               LEFT JOIN stock_profile p ON p.code=s.code
+               WHERE s.scan_last >= date('now', ?)
+               ORDER BY s.confirm DESC, s.code DESC""",
             (f"-{keep_days} day",)).fetchall()
     return [dict(r) for r in rows]
+
+
+def stock_profiles(codes):
+    """返回展示用资料缓存: {code: row}."""
+    codes = [str(code) for code in codes if code]
+    if not codes:
+        return {}
+    out = {}
+    with conn() as c:
+        # Keep the IN list below SQLite's conservative variable limit.
+        for start in range(0, len(codes), 500):
+            batch = codes[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            rows = c.execute(
+                f"SELECT code, industry, region, concepts, primary_concept, "
+                f"primary_business, fetched_at FROM stock_profile WHERE code IN ({marks})", batch).fetchall()
+            out.update({row["code"]: dict(row) for row in rows})
+    return out
+
+
+def save_stock_profiles(rows):
+    """保存展示资料，不改变训练数据或信号模型字段。"""
+    clean = [r for r in rows if r.get("code")]
+    if not clean:
+        return
+    with conn() as c:
+        c.executemany(
+            """INSERT OR REPLACE INTO stock_profile
+               (code, industry, region, concepts, primary_concept, primary_business, fetched_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            [(r["code"], r.get("industry", ""), r.get("region", ""),
+              r.get("concepts", ""), r.get("primary_concept", ""),
+              r.get("primary_business", ""), float(r.get("fetched_at") or time.time()))
+             for r in clean])
 
 
 def pending_track(min_confirm=None, limit=2000):
@@ -483,6 +892,108 @@ def prune_zt(keep_days=90):
                   (f"-{keep_days} day",))
 
 
+# ---------------- RSS资讯缓存 ----------------
+
+def news_upsert(rows, keep_days=30):
+    """写入资讯并按规范化标题+日期跨来源去重，优先保留高质量来源。"""
+    if not rows:
+        return 0
+    update_sql = """UPDATE news_article SET
+        guid=?, title=?, summary=?, content=?, link=?, source=?, published_at=?, fetched_at=?,
+        tickers=?, industries=?, event_tags=?, sentiment_score=?, sentiment_label=?,
+        sentiment_confidence=?, source_tier=?, hour_tier=?, hour_label=?, note=?,
+        dedup_key=?, source_rank=? WHERE id=?"""
+    insert_sql = """INSERT INTO news_article(
+        guid,dedup_key,source_rank,title,summary,content,link,source,published_at,fetched_at,
+        tickers,industries,event_tags,sentiment_score,sentiment_label,
+        sentiment_confidence,source_tier,hour_tier,hour_label,note)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+    with conn() as c:
+        for r in rows:
+            title = r.get("title", "")
+            source = r.get("source", "")
+            published_at = r.get("published_at")
+            dedup_key = _news_dedup_key(title, published_at)
+            source_rank = _news_source_rank(source)
+            values = (r["guid"], title, r.get("summary", ""), r.get("content", ""),
+                      r.get("link", ""), source, published_at, r.get("fetched_at"),
+                      json.dumps(r.get("tickers", []), ensure_ascii=False),
+                      json.dumps(r.get("industries", []), ensure_ascii=False),
+                      json.dumps(r.get("event_tags", []), ensure_ascii=False),
+                      r.get("sentiment_score"), r.get("sentiment_label"),
+                      r.get("sentiment_confidence"), r.get("source_tier", "neutral"),
+                      r.get("hour_tier"), r.get("hour_label"), r.get("note"),
+                      dedup_key, source_rank)
+            existing = c.execute(
+                "SELECT id, source_rank FROM news_article WHERE dedup_key=? OR guid=? "
+                "ORDER BY source_rank DESC, id LIMIT 1", (dedup_key, r["guid"])).fetchone()
+            if existing is None:
+                c.execute(insert_sql, (r["guid"], dedup_key, source_rank, *values[1:-2]))
+            elif source_rank >= int(existing[1] or 0):
+                c.execute(update_sql, (*values, existing[0]))
+        c.execute("DELETE FROM news_article WHERE fetched_at < datetime('now', ?)",
+                  (f"-{int(keep_days)} day",))
+    return len(rows)
+
+
+def news_list(page=1, page_size=30, keyword="", source="", sentiment="",
+              ticker="", event=""):
+    """查询资讯流并返回列表、总数和情绪汇总。"""
+    page = max(1, int(page)); page_size = max(1, min(100, int(page_size)))
+    where = []
+    params = []
+    if keyword:
+        like = f"%{keyword}%"
+        where.append("(title LIKE ? OR summary LIKE ? OR content LIKE ? OR source LIKE ?)")
+        params.extend([like, like, like, like])
+    if source:
+        where.append("source=?"); params.append(source)
+    if sentiment in ("利好", "利空", "中性"):
+        where.append("sentiment_label=?"); params.append(sentiment)
+    if ticker:
+        where.append("tickers LIKE ?"); params.append(f"%{ticker}%")
+    if event:
+        where.append("event_tags LIKE ?"); params.append(f"%{event}%")
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    with conn() as c:
+        total = c.execute("SELECT COUNT(*) FROM news_article" + clause, params).fetchone()[0]
+        offset = (page - 1) * page_size
+        rows = c.execute(
+            "SELECT * FROM news_article" + clause +
+            " ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?",
+            params + [page_size, offset]).fetchall()
+        summary = c.execute(
+            "SELECT COUNT(*), SUM(sentiment_label='利好'), SUM(sentiment_label='利空'), "
+            "SUM(sentiment_label='中性'), AVG(sentiment_score) FROM news_article" + clause,
+            params).fetchone()
+    out = []
+    for row in rows:
+        item = dict(row)
+        for key in ("tickers", "industries", "event_tags"):
+            try:
+                item[key] = json.loads(item[key] or "[]")
+            except (TypeError, ValueError):
+                item[key] = []
+        out.append(item)
+    return {"items": out, "total": total, "page": page, "page_size": page_size,
+            "summary": {"total": summary[0] or 0, "positive": summary[1] or 0,
+                        "negative": summary[2] or 0, "neutral": summary[3] or 0,
+                        "score": round(summary[4], 3) if summary[4] is not None else None}}
+
+
+def news_sources():
+    with conn() as c:
+        rows = c.execute("SELECT source, COUNT(*) n FROM news_article "
+                         "GROUP BY source ORDER BY n DESC, source").fetchall()
+    return [{"name": r[0], "count": r[1]} for r in rows]
+
+
+def news_stats():
+    with conn() as c:
+        latest, total = c.execute("SELECT MAX(published_at), COUNT(*) FROM news_article").fetchone()
+    return {"latest": latest, "total": total or 0}
+
+
 # ---------------- 财务质量(现金转化率)缓存 ----------------
 
 def fin_all():
@@ -525,6 +1036,114 @@ def _agg(c, where, params):
         out[f"win{n}"] = win
         out[f"avg{n}"] = avg
     return out
+
+
+def historical_div_backtest(snapshot_id, lag=4, horizons=(1, 3, 5, 10)):
+    """回测一个历史底背离快照, 收益从确认日收盘价起算。
+
+    只使用扫描缓存中确认日之后的已收盘K线; 未走满某个周期的样本
+    保留在样本总数中, 但不进入该周期的胜率/均收益分母。
+    """
+    try:
+        snapshot_id = int(snapshot_id)
+    except (TypeError, ValueError):
+        return {"snapshot": None, "lag": 4, "horizons": list(horizons),
+                "overall": {}, "by_score": [], "by_tf": [], "sample_count": 0}
+    lag = int(lag) if str(lag).isdigit() else 4
+    lag = lag if lag in (2, 3, 4) else 4
+    horizons = tuple(sorted({int(n) for n in horizons if int(n) > 0}))
+    if not horizons:
+        horizons = (1, 3, 5, 10)
+    with conn() as c:
+        meta = c.execute(
+            "SELECT id, scan_date, captured_at, data_asof, row_count "
+            "FROM div_snapshot WHERE id=?", (snapshot_id,)).fetchone()
+        if not meta:
+            return {"snapshot": None, "lag": lag, "horizons": list(horizons),
+                    "overall": {}, "by_score": [], "by_tf": [], "sample_count": 0}
+        if lag == 4:
+            rows = c.execute(
+                "SELECT row_json FROM div_snapshot_row WHERE snapshot_id=?",
+                (snapshot_id,)).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT row_json FROM div_snapshot_lag_row "
+                "WHERE snapshot_id=? AND lag=?", (snapshot_id, lag)).fetchall()
+
+        samples = []
+        max_horizon = max(horizons)
+        for raw in rows:
+            try:
+                item = json.loads(raw[0])
+            except (TypeError, ValueError):
+                continue
+            code = str(item.get("code") or "")
+            tf = str(item.get("tf") or "")
+            confirm = str(item.get("confirm") or "")[:10]
+            if not code or not tf or not confirm:
+                continue
+            base = item.get("confirm_close")
+            try:
+                base = float(base) if base is not None else None
+            except (TypeError, ValueError):
+                base = None
+            bars = c.execute(
+                "SELECT label,c FROM kline_scan_cache "
+                "WHERE code=? AND tf=? AND label>=? "
+                "ORDER BY label LIMIT ?", (code, tf, confirm, max_horizon + 1)
+            ).fetchall()
+            if base is None:
+                for label, close in bars:
+                    if str(label)[:10] == confirm:
+                        try:
+                            base = float(close)
+                        except (TypeError, ValueError):
+                            base = None
+                        break
+            if base is None or base == 0:
+                continue
+            future = []
+            for label, close in bars:
+                if str(label)[:10] > confirm:
+                    try:
+                        future.append(float(close))
+                    except (TypeError, ValueError):
+                        continue
+                if len(future) >= max_horizon:
+                    break
+            returns = {}
+            for n in horizons:
+                returns[str(n)] = (round((future[n - 1] / base - 1) * 100, 2)
+                                   if len(future) >= n else None)
+            samples.append({"code": code, "tf": tf,
+                            "score": item.get("score"), "returns": returns})
+
+    def aggregate(items):
+        out = {"samples": len(items)}
+        for n in horizons:
+            vals = [x["returns"].get(str(n)) for x in items
+                    if x["returns"].get(str(n)) is not None]
+            out[f"n{n}"] = len(vals)
+            out[f"win{n}"] = (round(sum(v > 0 for v in vals) / len(vals) * 100, 1)
+                               if vals else None)
+            out[f"avg{n}"] = (round(sum(vals) / len(vals), 2) if vals else None)
+        return out
+
+    score_groups = ((0, 2), (3, 4), (5, 9))
+    by_score = []
+    for lo, hi in score_groups:
+        items = [x for x in samples
+                 if x["score"] is not None and lo <= float(x["score"]) <= hi]
+        by_score.append({"key": f"{lo}-{hi}", "name": f"共振分{lo}-{hi}",
+                         **aggregate(items)})
+    by_tf = []
+    for tf, name in (("day", "日线"), ("week", "周线")):
+        items = [x for x in samples if x["tf"] == tf]
+        if items:
+            by_tf.append({"key": tf, "name": name, **aggregate(items)})
+    return {"snapshot": dict(meta), "lag": lag, "horizons": list(horizons),
+            "sample_count": len(samples), "overall": aggregate(samples),
+            "by_score": by_score, "by_tf": by_tf}
 
 
 def stats():

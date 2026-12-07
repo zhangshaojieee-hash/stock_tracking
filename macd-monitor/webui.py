@@ -9,12 +9,16 @@ MACD 监控自选管理 Web UI
 用法: python3 webui.py  然后浏览器打开 http://localhost:8688
 """
 import collections
+import hashlib
+import html
 import itertools
 import json
 import os
 import re
 import threading
 import time
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
@@ -22,16 +26,19 @@ from urllib.parse import urlparse, parse_qs, quote
 import requests
 
 # 复用监控进程的 MACD/背离检测逻辑, 保证面板与推送口径一致
-from monitor import (bar_complete, combine_resonance, detect_divergences,
-                     fetch_klines, is_trading_time, now_cst,
-                     recent_tf_signals, send_feishu_text)
+from monitor import (TF_NAME, bar_complete, combine_resonance, detect_divergences,
+                     find_dif_pivots,
+                     fetch_klines, fetch_ohlc_klines, fmt_label, is_trading_time,
+                     minute_dt, now_cst, recent_tf_signals, send_feishu_text)
 from monitor import macd as calc_macd
 import db
 import macro
 import model as ml_model
+import model_catalog
 import net
 import obs
 import zt
+import stock_profile
 from net import robust_get, fetch_quotes_any
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +85,16 @@ SHARE_HIST_PATH = os.path.join(BASE, "etf_share_hist.json")
 SHARE_LOCK = threading.Lock()
 SNAP_KEEP_DAYS = 500   # 每只ETF保留的日度份额快照数
 
+NEWS_DEFAULT_FEEDS = [
+    {"name": "财联社", "url": "https://www.cls.cn/rss"},
+    {"name": "新浪财经", "url": "https://finance.sina.com.cn/roll/finance.rdf"},
+    {"name": "东方财富", "url": "https://rss.eastmoney.com/rssfeed/finance.xml"},
+]
+NEWS_LOCK = threading.Lock()
+NEWS_STATE = {"last_fetch": 0.0, "last_ok": 0.0, "last_error": "", "fetched": 0}
+NEWS_FETCH_SEC = 300
+NEWS_KEEP_DAYS = 30
+
 
 def load_json(path, default):
     try:
@@ -100,6 +117,195 @@ def save_cfg(cfg):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_PATH)
+
+
+def _news_cfg():
+    with CFG_LOCK:
+        cfg = load_cfg()
+    news_cfg = cfg.get("news") or {}
+    feeds = news_cfg.get("feeds") or NEWS_DEFAULT_FEEDS
+    normalized = []
+    for feed in feeds:
+        if isinstance(feed, str):
+            feed = {"url": feed}
+        if not isinstance(feed, dict) or not feed.get("url"):
+            continue
+        normalized.append({"name": str(feed.get("name") or feed["url"]),
+                           "url": str(feed["url"])})
+    return {
+        "feeds": normalized,
+        "refresh_sec": max(60, int(news_cfg.get("refresh_sec", NEWS_FETCH_SEC))),
+        "keep_days": max(1, int(news_cfg.get("keep_days", NEWS_KEEP_DAYS))),
+    }
+
+
+def _strip_markup(value):
+    value = html.unescape(str(value or ""))
+    value = re.sub(r"<[^>]+>", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _xml_text(node, names):
+    if node is None:
+        return ""
+    wanted = set(names)
+    for child in list(node):
+        if child.tag.rsplit("}", 1)[-1].lower() in wanted:
+            return "".join(child.itertext()).strip()
+    return ""
+
+
+def _parse_news_date(value):
+    if not value:
+        return None
+    try:
+        dt = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _news_entities(title, text):
+    haystack = f"{title} {text}".lower()
+    tickers, industries = [], []
+    with CFG_LOCK:
+        stocks = load_cfg().get("stocks", [])
+    for stock in stocks:
+        code = str(stock.get("code") or "").lower()
+        name = str(stock.get("name") or "")
+        aliases = [name.lower()] if name else []
+        if code:
+            aliases.extend([code, code[-6:]])
+        if any(alias and alias in haystack for alias in aliases):
+            tickers.append({"code": code, "name": name})
+    industry_terms = ("人工智能", "半导体", "芯片", "新能源", "光伏", "医药", "银行",
+                      "券商", "房地产", "军工", "机器人", "汽车", "消费", "算力")
+    industries = [term for term in industry_terms if term in haystack]
+    return tickers, industries
+
+
+_NEWS_POSITIVE = ("增长", "盈利", "回购", "增持", "中标", "突破", "利好", "上涨", "签约", "获批", "创新高")
+_NEWS_NEGATIVE = ("下滑", "亏损", "减持", "处罚", "立案", "退市", "暴跌", "风险", "违规", "利空", "问询")
+_NEWS_EVENTS = (
+    ("立案调查", "立案调查", "bearish"), ("处罚", "监管", "bearish"),
+    ("违规", "监管", "bearish"), ("退市", "退市风险", "bearish"),
+    ("减持", "减持", "bearish"), ("增持", "增持", "bullish"),
+    ("回购", "回购", "bullish"), ("业绩预告", "业绩预告", "bullish"),
+    ("净利润增长", "业绩", "bullish"), ("涨停", "涨停", "bullish"),
+    ("战略合作", "战略合作", "bullish"), ("政策", "政策", "neutral"),
+    ("财报", "财报", "neutral"),
+)
+
+
+def _news_enrichment(title, summary, source, published_at):
+    text = f"{title} {summary}"
+    tickers, industries = _news_entities(title, summary)
+    pos = sum(text.count(word) for word in _NEWS_POSITIVE)
+    neg = sum(text.count(word) for word in _NEWS_NEGATIVE)
+    raw = pos - neg
+    score = round(max(-1.0, min(1.0, raw / max(3.0, pos + neg))), 3) if raw else 0.0
+    label = "利好" if score >= 0.2 else ("利空" if score <= -0.2 else "中性")
+    confidence = round(min(0.99, 0.5 + abs(score) * 0.45 + min(pos + neg, 3) * 0.04), 3)
+    events, event_dirs = [], []
+    for keyword, tag, direction in _NEWS_EVENTS:
+        if keyword in text and tag not in events:
+            events.append(tag)
+            event_dirs.append(direction)
+    if any(d == "bearish" for d in event_dirs):
+        label = "利空"
+    elif any(d == "bullish" for d in event_dirs) and not any(d == "bearish" for d in event_dirs):
+        label = "利好"
+    source_tier = "gold" if any(word in source for word in ("财联社", "同花顺", "东方财富")) else "neutral"
+    hour_tier, hour_label = None, None
+    hour = None
+    if published_at:
+        try:
+            hour = int(published_at[11:13])
+        except (TypeError, ValueError):
+            pass
+    if hour == 21:
+        hour_tier, hour_label = "gold", "黄金时段"
+    elif hour in (10, 11, 19, 20):
+        hour_tier, hour_label = "active", "活跃时段"
+    elif hour in (0, 1, 2, 3, 4, 5, 23):
+        hour_tier, hour_label = "noise", "噪声时段"
+    note_parts = []
+    if source_tier == "gold":
+        note_parts.append("高质量源")
+    if hour_label:
+        note_parts.append(hour_label)
+    if events:
+        note_parts.append("/".join(events[:2]))
+    return {"tickers": tickers, "industries": industries, "event_tags": events,
+            "sentiment_score": score, "sentiment_label": label,
+            "sentiment_confidence": confidence, "source_tier": source_tier,
+            "hour_tier": hour_tier, "hour_label": hour_label,
+            "note": " · ".join(note_parts) or None}
+
+
+def _parse_news_feed(body, feed_name):
+    root = ET.fromstring(body)
+    channel = next((node for node in root.iter() if node.tag.rsplit("}", 1)[-1].lower() == "channel"), root)
+    items = []
+    for node in list(channel):
+        kind = node.tag.rsplit("}", 1)[-1].lower()
+        if kind not in ("item", "entry"):
+            continue
+        title = _strip_markup(_xml_text(node, {"title"}))
+        summary = _strip_markup(_xml_text(node, {"description", "summary", "content"}))
+        link = _xml_text(node, {"link"})
+        if not link:
+            link_node = next((c for c in list(node) if c.tag.rsplit("}", 1)[-1].lower() == "link"), None)
+            link = (link_node.attrib.get("href", "") if link_node is not None else "")
+        guid = _xml_text(node, {"guid", "id"}) or link or f"{feed_name}:{title}"
+        published = _parse_news_date(_xml_text(node, {"pubdate", "published", "updated", "date"}))
+        if not title:
+            continue
+        text = summary[:4000]
+        items.append({"guid": hashlib.sha256(guid.encode("utf-8", "ignore")).hexdigest(),
+                      "title": title[:300], "summary": text, "content": text,
+                      "link": link[:1000], "source": feed_name, "published_at": published})
+    return items
+
+
+def refresh_news():
+    """抓取全部配置RSS源；每个源独立失败，返回本轮状态。"""
+    cfg = _news_cfg()
+    rows, errors = [], []
+    for feed in cfg["feeds"]:
+        try:
+            response = robust_get(feed["url"], timeout=15,
+                                  headers={"Accept": "application/rss+xml, application/atom+xml, text/xml"})
+            response.raise_for_status()
+            parsed = _parse_news_feed(response.content, feed["name"])
+            for item in parsed:
+                item.update(_news_enrichment(item["title"], item["summary"],
+                                             item["source"], item["published_at"]))
+                item["fetched_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            rows.extend(parsed)
+        except Exception as exc:
+            errors.append(f"{feed['name']}: {str(exc)[:120]}")
+    inserted = db.news_upsert(rows, cfg["keep_days"])
+    with NEWS_LOCK:
+        NEWS_STATE.update({"last_fetch": time.time(), "last_ok": time.time() if rows else NEWS_STATE["last_ok"],
+                           "last_error": "; ".join(errors), "fetched": inserted})
+    return {"fetched": inserted, "errors": errors}
+
+
+def _news_loop():
+    time.sleep(5)
+    while True:
+        try:
+            refresh_news()
+        except Exception as exc:
+            with NEWS_LOCK:
+                NEWS_STATE["last_error"] = str(exc)[:200]
+        time.sleep(_news_cfg()["refresh_sec"])
 
 
 def search_suggest(q):
@@ -414,59 +620,230 @@ def _radar_loop():
         time.sleep(RADAR_SEC)
 
 
-# ---------------- 盘中实时背离预览(自选股60分钟线) ----------------
-# 交易时段每5分钟对自选股的60分钟K线跑一轮底背离检测(基于已收盘60分钟线),
+# ---------------- 盘中实时背离预览(自选股多周期分钟线) ----------------
+# 交易时段每5分钟对自选股已选周期跑一轮底/顶背离检测(基于已收盘K线),
 # 结果经SSE推给前端展示"盘中预览"徽章, 并以低优先级文本推送飞书(每信号每日一次);
 # 非交易时段不扫描。预览信号带 provisional 标记, 收盘后由16:00全量扫描正式确认
 
 INTRADAY_SEC = 300        # 交易时段扫描间隔(秒)
-INTRADAY_RECENT = 60      # 只保留最近60根60分钟线内成立的预览信号
-INTRADAY_TF = "60m"
+INTRADAY_RECENT = 320     # 自选股候选池持续观察，覆盖本次拉取的完整分钟窗口
+INTRADAY_TF_OPTIONS = ("1m", "5m", "15m", "30m", "60m", "day", "week")
+INTRADAY_TF_DEFAULT = ("60m",)
 
 INTRADAY_LOCK = threading.Lock()
 INTRADAY_ROWS = []        # 最近一轮扫描到的预览信号(前端初始加载用)
-INTRADAY_PUSHED = {}      # (code, date2) -> 上次推送日, 飞书去重
+INTRADAY_PUSHED = {}      # 兼容旧状态变量；买卖点事件使用 ENTRY_PUSHED 去重
+ENTRY_RULES = {
+    "steady": "稳健：突破确认K线最高价 + DIF继续上行",
+    "balanced": "平衡：高于第二低点 + DIF连续上行 + MACD柱转强",
+    "aggressive": "激进：底背离确认后直接提醒",
+}
+SELL_RULES = {
+    "steady": "稳健：跌破确认K线最低价 + DIF继续下行",
+    "balanced": "平衡：低于第二高点 + DIF连续下行 + MACD柱转弱",
+    "aggressive": "激进：顶背离确认后直接提醒",
+}
+ENTRY_STATE_PATH = os.path.join(BASE, "entry_alerts.json")
+ENTRY_STATE_LOCK = threading.Lock()
+try:
+    with open(ENTRY_STATE_PATH, encoding="utf-8") as f:
+        ENTRY_PUSHED = json.load(f)
+except Exception:
+    ENTRY_PUSHED = {}
 
 
-def _intraday_bars60(code, now):
-    """拉取并修剪自选股的已收盘60分钟K线, 不足返回 None"""
+def _intraday_timeframes(cfg=None):
+    cfg = cfg or load_cfg()
+    selected = cfg.get("intraday_timeframes", list(INTRADAY_TF_DEFAULT))
+    if isinstance(selected, str):
+        selected = [selected]
+    out = list(dict.fromkeys(tf for tf in selected if tf in INTRADAY_TF_OPTIONS))
+    return out or list(INTRADAY_TF_DEFAULT)
+
+
+def _intraday_bars(code, tf, now):
+    """拉取并修剪自选股某周期的已收盘K线。"""
     try:
-        rows = fetch_klines(code, INTRADAY_TF, 320)
+        rows = fetch_klines(code, tf, 320)
     except Exception:
         return None
-    if len(rows) < 120:   # 60根窗口 + 极值确认窗口 + MACD预热下限
+    if len(rows) < 120:
         return None
     last = len(rows) - 1
-    if not bar_complete(INTRADAY_TF, rows[last][0], now):   # 剔除未收盘K线
+    if not bar_complete(tf, rows[last][0], now):
         last -= 1
     if last < 120:
         return None
     return rows[:last + 1]
 
 
-def _intraday_divs(code, name, bars):
-    """基于已收盘60分钟线的底背离预览信号行"""
+def _intraday_bars60(code, now):
+    """兼容旧调用，返回默认60分钟已收盘K线。"""
+    return _intraday_bars(code, "60m", now)
+
+
+def _selected_rules(cfg, key, legacy_key, rules):
+    """读取多选规则；旧版单值配置自动迁移为单项列表。"""
+    selected = cfg.get(key)
+    if isinstance(selected, str):
+        selected = [selected]
+    if not isinstance(selected, list):
+        selected = [cfg.get(legacy_key, "steady")]
+    selected = list(dict.fromkeys(rule for rule in selected if rule in rules))
+    return selected or ["steady"]
+
+
+def _entry_rules(cfg=None):
+    return _selected_rules(cfg or load_cfg(), "entry_rules", "entry_rule", ENTRY_RULES)
+
+
+def _sell_rules(cfg=None):
+    return _selected_rules(cfg or load_cfg(), "sell_rules", "sell_rule", SELL_RULES)
+
+
+def _entry_config():
+    return _entry_rules()[0]
+
+
+def _intraday_divs(code, name, bars, tf):
+    """基于已收盘分钟线的底背离和顶背离预览信号行。"""
     last = len(bars) - 1
     closes = [c for _, c in bars]
-    dif, _, _ = calc_macd(closes)
+    dif, dea, hist = calc_macd(closes)
     out = []
     for d in detect_divergences(bars, dif, last, pairs=3):
-        if d["div"] != "bull" or d["p2"] < last - INTRADAY_RECENT + 1:
+        if d["p2"] < last - INTRADAY_RECENT + 1:
             continue
+        ci = d["confirm"]
         out.append({
-            "code": code, "name": name, "tf": INTRADAY_TF,
+            "code": code, "name": name, "tf": tf,
+            "div": d["div"],
             "date1": bars[d["p1"]][0], "date2": bars[d["p2"]][0],
             "price1": d["c1"], "price2": d["c2"],
             "dif1": round(d["d1"], 4), "dif2": round(d["d2"], 4),
-            "confirm": bars[d["confirm"]][0],
+            "confirm": bars[ci][0], "confirm_index": ci,
+            "confirm_close": closes[ci], "confirm_high": None,
+            "dif_confirm": round(dif[ci], 4), "hist_confirm": round(hist[ci], 4),
             "provisional": True,
         })
     return out
 
 
+def _entry_candidate(rule, signal, bars, ohlc, current_price):
+    """用已收盘分钟线指标判断买点候选，实时价只用于价格触发。"""
+    last = len(bars) - 1
+    ci = signal["confirm_index"]
+    # 自选股是用户主动挑选的候选池，结构在盘中保留窗口内持续观察。
+    # 不按确认后根数硬失效，避免用户晚间加入自选后错过后续买点触发。
+    if ci > last or ci < 1:
+        return None
+    closes = [c for _, c in bars]
+    dif, dea, hist = calc_macd(closes)
+    price = float(current_price or closes[-1])
+    if rule == "aggressive":
+        return "底背离确认完成"
+    dif_up = dif[-1] > dif[ci] and dif[-1] > dif[-2]
+    if rule == "steady":
+        if not ohlc:
+            return None
+        confirm_label = signal.get("confirm")
+        confirm_bar = next((row for row in ohlc if row[0] == confirm_label), None)
+        if confirm_bar is None:
+            return None
+        confirm_high = float(confirm_bar[3])
+        if price > confirm_high and dif_up:
+            return f"当前价 {price:.2f} 突破确认K线最高价 {confirm_high:.2f}，DIF继续上行"
+        return None
+    hist_up = hist[-1] > hist[ci] and hist[-1] > hist[-2]
+    if price > signal["price2"] and dif_up and hist_up:
+        return (f"当前价 {price:.2f} 高于低点B {signal['price2']:.2f}，"
+                "DIF连续上行且MACD柱转强")
+    return None
+
+
+def _top_structure_candidate(signal, bars):
+    """顶背离确认后，最新已收盘K线出现DIF下穿DEA时形成顶部结构。"""
+    last = len(bars) - 1
+    ci = signal["confirm_index"]
+    if ci >= last or last < 1:
+        return None
+    closes = [c for _, c in bars]
+    dif, dea, _ = calc_macd(closes)
+    if dif[-2] >= dea[-2] and dif[-1] < dea[-1]:
+        return f"顶背离确认后，DIF于 {bars[-1][0]} 下穿 DEA 形成死叉"
+    return None
+
+
+def _sell_candidate(rule, signal, bars, ohlc, current_price):
+    """用已收盘分钟线指标判断顶背离后的卖点候选。"""
+    last = len(bars) - 1
+    ci = signal["confirm_index"]
+    if ci > last or ci < 1:
+        return None
+    closes = [c for _, c in bars]
+    dif, dea, hist = calc_macd(closes)
+    price = float(current_price)
+    if rule == "aggressive":
+        return "顶背离确认完成"
+    dif_down = dif[-1] < dif[ci] and dif[-1] < dif[-2]
+    if rule == "steady":
+        if not ohlc:
+            return None
+        confirm_label = signal.get("confirm")
+        confirm_bar = next((row for row in ohlc if row[0] == confirm_label), None)
+        if confirm_bar is None:
+            return None
+        confirm_low = float(confirm_bar[4])
+        if price < confirm_low and dif_down:
+            return f"当前价 {price:.2f} 跌破确认K线最低价 {confirm_low:.2f}，DIF继续下行"
+        return None
+    hist_down = hist[-1] < hist[ci] and hist[-1] < hist[-2]
+    if price < signal["price2"] and dif_down and hist_down:
+        return (f"当前价 {price:.2f} 低于高点B {signal['price2']:.2f}，"
+                "DIF连续下行且MACD柱转弱")
+    return None
+
+
+def _save_entry_state():
+    tmp = ENTRY_STATE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(ENTRY_PUSHED, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, ENTRY_STATE_PATH)
+
+
+def _mark_entry_event(key, now):
+    """记录一次性提醒事件；返回该事件本轮是否首次触发。"""
+    with ENTRY_STATE_LOCK:
+        if key in ENTRY_PUSHED:
+            return False
+        ENTRY_PUSHED[key] = now.strftime("%Y-%m-%d %H:%M:%S")
+        _save_entry_state()
+        return True
+
+
+def _prepare_watch_baseline(code, tf, signals, now):
+    """首次观察某只自选股某周期时记录已有结构，避免重启后补发历史顶背离。"""
+    baseline_key = f"baseline|{code}|{tf}"
+    with ENTRY_STATE_LOCK:
+        if baseline_key in ENTRY_PUSHED:
+            return False
+        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        ENTRY_PUSHED[baseline_key] = timestamp
+        for signal in signals:
+            key = f"seen|{code}|{tf}|{signal['div']}|{signal['date2']}"
+            ENTRY_PUSHED[key] = timestamp
+        _save_entry_state()
+        return True
+
+
+def _mark_seen_structure(code, tf, signal, now):
+    """记录结构是否首次出现，用于识别自选股加入后的新顶背离。"""
+    return _mark_entry_event(
+        f"seen|{code}|{tf}|{signal['div']}|{signal['date2']}", now)
+
+
 def _intraday_scanner():
-    """后台线程: 交易时段定期扫描自选股60分钟线底背离 + 多周期共振,
-    SSE推送 + 飞书低优先级通知; 非交易时段低频维持共振快照"""
+    """后台线程: 交易时段扫描自选股底背离候选和多周期共振。"""
     while True:
         try:
             now = now_cst()
@@ -474,7 +851,6 @@ def _intraday_scanner():
                 _intraday_round(now)
                 time.sleep(INTRADAY_SEC)
             else:
-                # 非交易时段: 数据收盘后不变, 共振快照2小时校准一次
                 if time.time() - RESONANCE_TS > RESONANCE_IDLE_SEC:
                     _resonance_round(now)
                 time.sleep(60)
@@ -483,37 +859,122 @@ def _intraday_scanner():
 
 
 def _intraday_round(now):
-    """一轮盘中扫描: 60分钟背离预览(拉一次60m数据, 共振计算复用)"""
-    today = now.strftime("%Y-%m-%d")
+    """一轮盘中扫描: 按选定周期独立判断买点、顶背离、顶部结构和卖点。"""
     with CFG_LOCK:
-        stocks = load_cfg().get("stocks", [])
+        cfg = load_cfg()
+        stocks = cfg.get("stocks", [])
+    timeframes = _intraday_timeframes(cfg)
+    buy_rules = _entry_rules(cfg)
+    sell_rules = _sell_rules(cfg)
+    sell_enabled = bool(cfg.get("sell_alert_enabled", True))
+    quotes = fetch_quotes([s.get("code", "") for s in stocks])
     fresh, alerts, res_rows = [], [], []
     for s in stocks:
         code, name = s.get("code", ""), s.get("name", "")
-        bars60 = _intraday_bars60(code, now)
-        if bars60 is not None:
-            for r in _intraday_divs(code, name, bars60):
+        quote_price = (quotes.get(code) or {}).get("price")
+        bars_by_tf = {}
+        for tf in timeframes:
+            bars = _intraday_bars(code, tf, now)
+            if bars is None:
+                continue
+            bars_by_tf[tf] = bars
+            ohlc = fetch_ohlc_klines(code, tf, 320)
+            if len(ohlc) >= 120:
+                last_ohlc = len(ohlc) - 1
+                if not bar_complete(tf, ohlc[last_ohlc][0], now):
+                    last_ohlc -= 1
+                ohlc = ohlc[:last_ohlc + 1]
+            signals = _intraday_divs(code, name, bars, tf)
+            first_observation = _prepare_watch_baseline(code, tf, signals, now)
+            for r in signals:
                 fresh.append(r)
-                key = (r["code"], r["date2"])
-                if INTRADAY_PUSHED.get(key) != today:
-                    INTRADAY_PUSHED[key] = today
-                    alerts.append(r)
-        res_rows.extend(_resonance_one(code, name, now, bars60))
-    if len(INTRADAY_PUSHED) > 500:   # 防止长期运行无限膨胀
-        for k in list(INTRADAY_PUSHED)[:250]:
-            INTRADAY_PUSHED.pop(k, None)
+                if quote_price is None:
+                    continue
+                is_bear = r["div"] == "bear"
+                is_new_structure = not first_observation and _mark_seen_structure(code, tf, r, now)
+                rules = sell_rules if is_bear else buy_rules
+                if is_bear:
+                    if sell_enabled:
+                        div_key = f"{code}|{tf}|{r['date2']}|sell_divergence"
+                        if is_new_structure and _mark_entry_event(div_key, now):
+                            div_alert = dict(r)
+                            div_alert.update({"alert_kind": "sell_divergence",
+                                              "entry_rule_label": "顶背离确认",
+                                              "entry_reason": "价格创新高而DIF高点降低",
+                                              "current_price": quote_price,
+                                              "triggered_at": now.strftime("%Y-%m-%d %H:%M")})
+                            alerts.append(div_alert)
+                        # 首次观察时已有的历史顶背离只建立基线；后续仍持续等待该结构的顶部确认。
+                        structure_reason = (_top_structure_candidate(r, bars)
+                                            if not first_observation else None)
+                        if structure_reason:
+                            struct_key = f"{code}|{tf}|{r['date2']}|top_structure"
+                            if _mark_entry_event(struct_key, now):
+                                struct_alert = dict(r)
+                                struct_alert.update({"alert_kind": "top_structure",
+                                                     "entry_rule_label": "顶部结构：DIF下穿DEA",
+                                                     "entry_reason": structure_reason,
+                                                     "current_price": quote_price,
+                                                     "triggered_at": now.strftime("%Y-%m-%d %H:%M")})
+                                alerts.append(struct_alert)
+                        for rule in rules:
+                            reason = _sell_candidate(rule, r, bars, ohlc, quote_price)
+                            if reason:
+                                key = f"{code}|{tf}|{r['date2']}|sell|{rule}"
+                                if _mark_entry_event(key, now):
+                                    alert = dict(r)
+                                    alert.update({"alert_kind": "sell",
+                                                  "entry_rule": rule,
+                                                  "entry_rule_label": SELL_RULES[rule],
+                                                  "entry_reason": reason,
+                                                  "current_price": quote_price,
+                                                  "triggered_at": now.strftime("%Y-%m-%d %H:%M")})
+                                    alerts.append(alert)
+                    else:
+                        pass
+                else:
+                    for rule in rules:
+                        reason = _entry_candidate(rule, r, bars, ohlc, quote_price)
+                        if reason:
+                            key = f"{code}|{tf}|{r['date2']}|buy|{rule}"
+                            if _mark_entry_event(key, now):
+                                alert = dict(r)
+                                alert.update({"alert_kind": "buy",
+                                              "entry_rule": rule,
+                                              "entry_rule_label": ENTRY_RULES[rule],
+                                              "entry_reason": reason,
+                                              "current_price": quote_price,
+                                              "triggered_at": now.strftime("%Y-%m-%d %H:%M")})
+                                alerts.append(alert)
+        res_rows.extend(_resonance_one(code, name, now, bars_by_tf.get("60m")))
     if alerts:
-        lines = [
-            f'[盘中预览] {r["name"]}({r["code"]}) 60分钟底背离 '
-            f'价格{r["price1"]:.2f}→{r["price2"]:.2f} '
-            f'DIF{r["dif1"]:.3f}→{r["dif2"]:.3f}(未收盘确认)'
-            for r in alerts]
+        lines = []
+        for r in alerts:
+            price = r["current_price"]
+            tf = r["tf"]
+            direction = "顶" if r["div"] == "bear" else "底"
+            title = {"sell": "卖点候选（止盈/减仓参考）",
+                     "sell_divergence": "顶背离确认（风险观察）",
+                     "top_structure": "顶部结构确认（风险观察）"}.get(r["alert_kind"], "买点候选")
+            structure = (f'{direction}背离结构：低点/高点A {fmt_label(tf, r["date1"])} / {r["price1"]:.2f}；'
+                         f'低点/高点B {fmt_label(tf, r["date2"])} / {r["price2"]:.2f}')
+            lines.append(
+                f'【{title}】{r["name"]}（{r["code"]}）\n'
+                f'周期：{TF_NAME.get(tf, tf)}线｜规则：{r["entry_rule_label"]}\n'
+                f'当前价：{price:.2f}（触发时间：北京时间 {r["triggered_at"]}）\n'
+                f'{structure}\n'
+                f'确认K线：{fmt_label(tf, r["confirm"])}，收盘 {r["confirm_close"]:.2f}\n'
+                f'触发依据：{r["entry_reason"]}\n'
+                '说明：这是形态触发后的候选信号，请结合持仓、行情和风险承受能力自行确认。')
         try:
-            with CFG_LOCK:
-                cfg = load_cfg()
-            send_feishu_text(cfg, "[MACD盘中预览·低优先级]\n" + "\n".join(lines))
+            send_feishu_text(cfg, "【MACD自选股买卖点候选】\n\n" + "\n\n".join(lines))
         except Exception:
             pass
+    if len(ENTRY_PUSHED) > 2000:
+        with ENTRY_STATE_LOCK:
+            for k in list(ENTRY_PUSHED)[:1000]:
+                ENTRY_PUSHED.pop(k, None)
+            _save_entry_state()
     with INTRADAY_LOCK:
         INTRADAY_ROWS[:] = fresh
     if fresh:
@@ -763,6 +1224,37 @@ def fetch_kline(code, tf="day", n=800):
     return _sina_kline(code, tf, n)
 
 
+def _normalize_training_week_labels(weekly, daily):
+    """将作者接口周线标签映射到每周第一根实际交易日，保持OHLC不变。"""
+    local_labels = {}
+    for row in daily or []:
+        try:
+            key = _week_key(row[0])
+        except (TypeError, ValueError):
+            continue
+        local_labels.setdefault(key, row[0])
+    out = []
+    for row in weekly or []:
+        item = list(row)
+        try:
+            key = _week_key(item[0])
+            item[0] = local_labels.get(
+                key, date.fromisocalendar(key[0], key[1], 1).isoformat())
+        except (TypeError, ValueError):
+            continue
+        out.append(item)
+    return out
+
+
+def fetch_training_kline(code, tf="day", n=800):
+    """作者训练行情入口，并兼容统一后的周线首个交易日标签。"""
+    rows = fetch_kline(code, tf, n)
+    if tf != "week" or not rows:
+        return rows
+    daily = fetch_kline(code, "day", max(800, n))
+    return _normalize_training_week_labels(rows, daily)
+
+
 # ---------------- 周线直接接口优先, 日线聚合自适应兜底 ----------------
 
 WEEK_DIRECT_LOCK = threading.Lock()
@@ -885,7 +1377,13 @@ def fetch_weekly_preferred(code, day_klines, now=None, n=800):
     cached = db.kscan_load(code, "week", n)
     full_due = time.time() - db.kscan_full_ts(code, "week") >= _KSCAN_FULL_SEC
     if cached and not full_due and _week_key(cached[-1][0]) >= _week_key(local[-1][0]):
-        return cached
+        normalized = _merge_weekly_bars([], cached, local, n)
+        if normalized != cached:
+            try:
+                db.kscan_save(code, "week", normalized, full=False)
+            except Exception:
+                pass
+        return normalized
     request_n = n if full_due or len(cached) < 120 else 12
     direct = _complete_weekly_rows(
         _fetch_direct_kline(code, "week", request_n), now)
@@ -905,11 +1403,9 @@ def fetch_weekly_preferred(code, day_klines, now=None, n=800):
 
 
 def fetch_model_kline(code, tf="day", n=800):
-    """训练/回填使用与扫描一致的日线优先、直接周线自适应口径。"""
-    day = fetch_kline_scan(code, "day", max(800, n))
-    if tf == "day":
-        return day
-    return fetch_weekly_preferred(code, day, now_cst(), n)
+    """训练/回填只读取独立研究集，禁止混入实时扫描周线。"""
+    from research_data import load_research_kline
+    return load_research_kline(code, tf, n)
 
 
 # ---------------- 全市场扫描K线日级缓存(SQLite) ----------------
@@ -993,7 +1489,7 @@ def fetch_kline_scan(code, tf="day", n=800):
 KLINE_CACHE_PATH = os.path.join(BASE, "kline_cache.json")
 KLINE_LOCK = threading.Lock()
 _KC = {"data": {}, "loaded": False}
-KLINE_KEEP = 800                 # 每标的每周期缓存的K线根数上限
+KLINE_KEEP = 1200                # 图表历史缓存上限
 KLINE_FULL_SEC = 7 * 86400       # 每周顺带全量刷新一次, 修正前复权历史
 KLINE_RECHECK_SEC = 3600         # 增量取到新数据后, 再次校验的间隔
 KLINE_IDLE_RECHECK_SEC = 4 * 3600  # 校验后无新数据(节假日)的冷却时间
@@ -1263,11 +1759,327 @@ def get_etf_share_history(code, tf="day"):
 # ---------------- 全市场底背离扫描(交易日收盘后16:00) ----------------
 
 DIV_LOCK = threading.Lock()
-DIV_SCAN = {"ts": 0, "rows": [], "scanning": False, "done": 0, "total": 0}
+DIV_SCAN = {"ts": 0, "rows": [], "scanning": False, "done": 0, "total": 0,
+            "snapshot_id": None}
 DIV_SCAN_HOUR = 16          # 每个交易日收盘后16:00才开始全量扫描
 _SCAN_NOW = threading.Event()   # 前端"立即更新"手动触发, 唤醒扫描线程
 DIV_RECENT = 100            # 只保留最近100周期内成立的背离
 DIV_KLINE_N = 800           # 日线窗口: 同时本地聚合出足够的周线MACD历史
+
+GOLDEN_LOCK = threading.Lock()
+GOLDEN_SCAN = {"ts": 0, "rows": [], "scanning": False, "snapshot_id": None,
+               "done": 0, "total": 0, "error": "", "phase": ""}
+GOLDEN_MAX_START_AGE = 90
+GOLDEN_WEEK_MAX_START_AGE = 26
+
+
+def _weekly_recent_spoon(stock, now, rule="strict"):
+    """Find a recent weekly spoon and its current handle-breakout state."""
+    bars = fetch_kline_scan(stock["code"], "week", DIV_KLINE_N)
+    while bars and not bar_complete("week", bars[-1][0], now):
+        bars.pop()
+    required = 52
+    if len(bars) < required:
+        return [{"code": stock["code"], "name": stock.get("name", ""),
+                 "price": stock.get("price"), "start_date": "", "date1": "",
+                 "date2": "", "stage": "历史数据不足", "position120": None,
+                 "base_width20": None, "pullback": None,
+                 "start_volume_ratio": None, "handle_price": None,
+                 "asof": bars[-1][0] if bars else "", "available_bars": len(bars),
+                 "required_bars": required, "timeframe": "week", "rule": rule}]
+
+    closes = [float(row[2]) for row in bars]
+    dif, _, hist = calc_macd(closes)
+    pivots, _ = find_dif_pivots(dif, len(bars) - 1, k=2)
+    n = len(bars)
+    current = n - 1
+    window = 24 if rule == "wide" else 20
+    recent_start = max(0, current - window)
+    trough_start = max(recent_start + 3, current - (16 if rule == "strict" else 19))
+    trough_end = current - 3
+    depth_min = 0.12 if rule == "strict" else 0.08
+    recovery_min = 0.72 if rule == "strict" else 0.60
+    pressure_tolerance = 0.995 if rule == "strict" else 0.95
+    volume_min = 1.05 if rule == "strict" else 0.80
+    best = None
+
+    for trough in range(trough_start, trough_end + 1):
+        left = bars[recent_start:max(recent_start, trough - 1)]
+        right = bars[min(n, trough + 2):current]
+        if len(left) < 4 or len(right) < 2:
+            continue
+        left_rim_idx = max(range(recent_start, trough - 1), key=lambda i: float(bars[i][3]))
+        right_rim_idx = max(range(trough + 2, current), key=lambda i: float(bars[i][3]))
+        left_rim = float(bars[left_rim_idx][3])
+        right_rim = float(bars[right_rim_idx][3])
+        trough_low = min(float(bars[i][4]) for i in range(max(recent_start, trough - 1), min(current, trough + 2)))
+        depth = (left_rim - trough_low) / left_rim if left_rim > 0 else 0.0
+        if depth < depth_min or depth > 0.55 or right_rim < left_rim * recovery_min:
+            continue
+
+        handle = bars[right_rim_idx + 1:current]
+        if len(handle) > 5:
+            handle = handle[-5:]
+        handle_low = min((float(row[4]) for row in handle), default=right_rim)
+        handle_high = max((float(row[3]) for row in handle), default=right_rim)
+        handle_drop = (right_rim - handle_low) / right_rim if right_rim else 1.0
+        if handle_drop > (0.18 if rule == "strict" else 0.25):
+            continue
+
+        pressure = max(right_rim, handle_high)
+        close = float(bars[current][2])
+        if close < pressure * pressure_tolerance:
+            continue
+        prior_vol = [float(row[5]) for row in bars[max(recent_start, current - 4):current]]
+        avg_vol = sum(prior_vol) / len(prior_vol) if prior_vol else 0.0
+        volume_ratio = float(bars[current][5]) / avg_vol if avg_vol > 0 else 0.0
+        if volume_ratio < volume_min:
+            continue
+
+        recent_div = []
+        for p2_pos, p2 in enumerate(pivots):
+            if p2 >= current or p2 < recent_start:
+                continue
+            for p1 in reversed(pivots[:p2_pos]):
+                if 3 <= p2 - p1 <= 20 and dif[p1] < 0 and dif[p2] < 0 \
+                        and closes[p2] < closes[p1] and dif[p2] > dif[p1]:
+                    recent_div.append((p1, p2))
+                    break
+        macd_repair = dif[current] > dif[trough] and hist[current] > hist[trough]
+        if rule == "strict" and not recent_div and not (dif[current] < 0 and macd_repair):
+            continue
+        if rule == "wide" and not recent_div and not macd_repair:
+            continue
+
+        position_low = min(float(row[4]) for row in bars[current - 20:current])
+        position_high = max(float(row[3]) for row in bars[current - 20:current])
+        position_pct = ((close - position_low) / (position_high - position_low) * 100
+                        if position_high > position_low else 0.0)
+        candidate = {
+            "code": stock["code"], "name": stock.get("name", ""),
+            "price": stock.get("price"), "start_date": bars[current][0],
+            "date1": bars[recent_div[-1][0]][0] if recent_div else "",
+            "date2": bars[recent_div[-1][1]][0] if recent_div else "",
+            "stage": "勺柄突破确认" if close >= pressure else "接近勺柄突破",
+            "position120": round(max(0.0, min(100.0, position_pct)), 1),
+            "base_width20": round((max(float(row[3]) for row in bars[max(recent_start, current - 12):current]) /
+                                   min(float(row[4]) for row in bars[max(recent_start, current - 12):current]) - 1) * 100, 1),
+            "pullback": round(handle_drop * 100, 1),
+            "start_volume_ratio": round(volume_ratio, 2),
+            "handle_price": round(pressure, 2), "asof": bars[current][0],
+            "timeframe": "week", "rule": rule,
+        }
+        if best is None or candidate["start_date"] > best["start_date"]:
+            best = candidate
+    return [best] if best else []
+
+
+def _golden_spoon_rows(stock, now, limitup_by_period, rule="strict", timeframe="day"):
+    """Find a qualifying golden-spoon sequence using closed bars only."""
+    is_week = timeframe == "week"
+    if is_week:
+        return _weekly_recent_spoon(stock, now, rule)
+    bars = fetch_kline_scan(stock["code"], timeframe, DIV_KLINE_N)
+    while bars and not bar_complete(timeframe, bars[-1][0], now):
+        bars = bars[:-1]
+    required_bars = 52 if is_week else 120
+    if len(bars) < required_bars:
+        return [{"code": stock["code"], "name": stock.get("name", ""),
+                 "price": stock.get("price"), "start_date": "", "date1": "",
+                 "date2": "", "stage": "历史数据不足", "position120": None,
+                 "base_width20": None, "pullback": None,
+                 "start_volume_ratio": None, "asof": bars[-1][0] if bars else "",
+                 "available_bars": len(bars), "required_bars": required_bars,
+                 "timeframe": timeframe, "rule": rule}]
+    closes = [float(row[2]) for row in bars]
+    dif, _, hist = calc_macd(closes)
+    pivots, _ = find_dif_pivots(dif, len(bars) - 1, k=2)
+    history = []
+    bar_index = {bar[0]: i for i, bar in enumerate(bars)}
+    for p2_pos, p2 in enumerate(pivots):
+        if p2 < len(bars) - (80 if is_week else 150):
+            continue
+        for p1 in reversed(pivots[:p2_pos]):
+            min_gap, max_gap = ((3, 20) if is_week else (5, 30))
+            if not min_gap <= p2 - p1 <= max_gap:
+                continue
+            if dif[p1] < 0 and dif[p2] < 0 and closes[p2] < closes[p1] and dif[p2] > dif[p1]:
+                history.append({"p1": p1, "p2": p2, "date1": bars[p1][0],
+                                "date2": bars[p2][0], "price1": closes[p1],
+                                "price2": closes[p2], "dif1": dif[p1], "dif2": dif[p2]})
+    out = []
+    lookback = 52 if is_week else 120
+    base_window = 12 if is_week else 20
+    max_start_age = GOLDEN_WEEK_MAX_START_AGE if is_week else GOLDEN_MAX_START_AGE
+    div_window = (26 if rule == "strict" else 40) if is_week else (90 if rule == "strict" else 150)
+    for k in range(lookback, len(bars)):
+        if k < len(bars) - max_start_age:
+            continue
+        period_key = _iso_week(bars[k][0]) if is_week else bars[k][0]
+        # Weekly golden-spoon follows the chart shape and volume structure;
+        # a daily limit-up is not required for a weekly setup.
+        if not is_week and stock["code"] not in limitup_by_period.get(period_key, set()):
+            continue
+        before = bars[max(0, k - lookback):k]
+        lo = min(float(x[4]) for x in before)
+        hi = max(float(x[3]) for x in before)
+        position = (float(bars[k][2]) - lo) / (hi - lo) if hi > lo else 1.0
+        base_bars = bars[max(0, k - base_window):k]
+        base_lo = min(float(x[4]) for x in base_bars)
+        base_hi = max(float(x[3]) for x in base_bars)
+        width = (base_hi / base_lo - 1) if base_lo > 0 else 1.0
+        vol_window = 3 if is_week else 5
+        breakout_window = 6 if is_week else 10
+        vol5 = sum(float(x[5]) for x in bars[k - vol_window:k]) / vol_window
+        breakout = float(bars[k][2]) > max(float(x[3]) for x in bars[k - breakout_window:k])
+        has_div = [d for d in history if d["date2"] < bars[k][0]
+                   and (k - bar_index.get(d["date2"], k)) <= div_window]
+        prior_dif = dif[max(0, k - (3 if is_week else 5)):k]
+        wide_momentum = bool(prior_dif and dif[k] > min(prior_dif))
+        if is_week:
+            # Weekly setups are identified by the shape and volume structure.
+            # A daily limit-up is intentionally not a prerequisite here.
+            dif_rising = dif[k] > min(prior_dif) if prior_dif else False
+            hist_turning = len(hist) >= 2 and hist[k] > hist[k - 1] > hist[k - 2]
+            if rule == "strict":
+                qualifies = (position <= 0.60 and width <= 0.50
+                             and bool(has_div)
+                             and (breakout or float(bars[k][2]) >= max(float(x[3]) for x in bars[k - 6:k]) * 0.98)
+                             and vol5 > 0 and float(bars[k][5]) >= vol5 * 1.10)
+            else:
+                qualifies = (position <= 0.75 and width <= 0.65
+                             and bool(has_div)
+                             and (breakout or float(bars[k][2]) >= max(float(x[3]) for x in bars[k - 6:k]) * 0.95)
+                             and vol5 > 0 and float(bars[k][5]) >= vol5 * 0.85)
+        elif rule == "strict":
+            qualifies = (position <= 0.35 and width <= 0.22 and breakout
+                         and bool(has_div) and vol5 > 0 and float(bars[k][5]) >= vol5 * 1.5)
+        else:
+            qualifies = (position <= 0.55 and width <= 0.35
+                         and (breakout or float(bars[k][2]) >= max(float(x[3]) for x in bars[k - 10:k]) * 0.98)
+                         and (bool(has_div) or (dif[k] < 0 and wide_momentum))
+                         and vol5 > 0 and float(bars[k][5]) >= vol5 * 1.1)
+        if not qualifies:
+            continue
+        follow_window = 5 if is_week else 9
+        peak = max(float(x[3]) for x in bars[k:min(k + follow_window, len(bars))])
+        trough = min(float(x[4]) for x in bars[k + 2:min(k + follow_window, len(bars))]) if k + 2 < len(bars) else float(bars[k][4])
+        pullback = (peak - trough) / peak if peak else 0.0
+        end = min(len(bars), k + follow_window)
+        pull_vol = [float(x[5]) for x in bars[k + 2:end]]
+        pull_avg = sum(pull_vol) / len(pull_vol) if pull_vol else 0.0
+        alive = float(bars[-1][4]) >= min(float(bars[k][1]), float(bars[k][4]))
+        valid_pull = len(pull_vol) >= 2 and (0.04 <= pullback <= 0.15 if rule == "strict" else 0.02 <= pullback <= 0.25) and pull_avg <= float(bars[k][5]) * (0.65 if rule == "strict" else 0.85)
+        today = bars[-1]
+        avg5 = sum(float(x[5]) for x in bars[-4:-1]) / 3
+        early_window = 3 if is_week else 4
+        early = valid_pull and float(today[2]) >= max(float(x[3]) for x in bars[-early_window:-1]) and float(today[2]) / float(bars[-2][2]) - 1 >= (0.03 if rule == "strict" else 0.02) and avg5 > 0 and float(today[5]) >= avg5 * (1.5 if rule == "strict" else 1.1)
+        strict = early and float(today[2]) > peak
+        if not alive:
+            stage = "已失效"
+        elif strict:
+            stage = "严格突破确认"
+        elif early:
+            stage = "二次启动提前信号"
+        elif valid_pull:
+            stage = "缩量回踩"
+        elif len(bars) - 1 <= k + 2:
+            stage = "周线启动观察" if is_week else "涨停启动观察"
+        elif len(bars) - 1 < k + 10:
+            stage = "等待缩量回踩"
+        else:
+            stage = "未完成回踩或形态失效"
+        div = has_div[-1] if has_div else None
+        out.append({"code": stock["code"], "name": stock.get("name", ""), "price": stock.get("price"),
+                    "start_date": bars[k][0], "date1": div["date1"] if div else "", "date2": div["date2"] if div else "",
+                    "stage": stage, "position120": round(position * 100, 1), "base_width20": round(width * 100, 1),
+                    "pullback": round(pullback * 100, 1), "start_volume_ratio": round(float(bars[k][5]) / vol5, 2),
+                    "asof": bars[-1][0], "rule": rule, "timeframe": timeframe})
+    if is_week and out:
+        # A weekly setup is a stock-level candidate, not one row for every
+        # qualifying week. Keep the latest event so the list remains actionable.
+        out.sort(key=lambda row: (row.get("code", ""), row.get("start_date", "")))
+        latest = {}
+        for row in out:
+            latest[row["code"]] = row
+        return list(latest.values())
+    return out
+
+
+def _run_golden_spoon_scan(scan_date, rule="strict", timeframe="day"):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    now = now_cst()
+    with GOLDEN_LOCK:
+        GOLDEN_SCAN.update(scanning=True, done=0, total=0, error="", phase="读取股票列表",
+                           rule=rule, timeframe=timeframe)
+    try:
+        rows = []
+        _reset_week_direct_state()
+        stocks = fetch_all_stocks()
+        if not stocks:
+            raise RuntimeError("获取A股列表失败")
+        now_date = now.date()
+        latest_index = _index_bars() or []
+        days_needed = (GOLDEN_WEEK_MAX_START_AGE + 2) * 7 if timeframe == "week" else GOLDEN_MAX_START_AGE + 1
+        dates = ([str(row[0])[:10] for row in latest_index[-days_needed:]
+                  if row and str(row[0])[:10] < now.strftime("%Y-%m-%d")]
+                 if timeframe == "day" else [])
+        limitup_by_period = {}
+        limitup_errors = []
+        with GOLDEN_LOCK:
+            GOLDEN_SCAN.update(done=0, total=len(dates),
+                               phase="获取近期涨停名单" if timeframe == "day" else "周线不要求涨停，准备形态扫描")
+
+        def _fetch_limitups(day):
+            try:
+                raw = zt._get(zt.ZT_API, day.replace("-", ""))
+                if not raw:
+                    return day, set(), "涨停名单接口无数据"
+                pool = zt.normalize_limit_up_pool(raw, day)
+                return day, {row["code"] for row in pool["zt"]}, ""
+            except Exception as exc:
+                return day, set(), str(exc)
+
+        if timeframe == "day":
+            with ThreadPoolExecutor(max_workers=min(8, SCAN_WORKERS)) as executor:
+                futures = [executor.submit(_fetch_limitups, day) for day in dates]
+                for future in as_completed(futures):
+                    day, codes, error = future.result()
+                    limitup_by_period.setdefault(day, set()).update(codes)
+                    if error:
+                        obs.record("WARNING", "golden_spoon", f"涨停名单获取失败 {day}: {error}")
+                        limitup_errors.append(f"{day}: {error}")
+                    with GOLDEN_LOCK:
+                        GOLDEN_SCAN["done"] += 1
+        if timeframe == "day" and len(limitup_errors) == len(dates):
+            raise RuntimeError("近期涨停名单全部获取失败：" + "; ".join(limitup_errors[:3]))
+        with GOLDEN_LOCK:
+            GOLDEN_SCAN.update(done=0, total=len(stocks), phase="读取缓存并扫描全市场")
+        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
+            futures = [executor.submit(_golden_spoon_rows, stock, now, limitup_by_period, rule, timeframe)
+                       for stock in stocks]
+            for future in as_completed(futures):
+                try:
+                    rows.extend(future.result())
+                except Exception as exc:
+                    obs.record("WARNING", "golden_spoon", f"单股扫描失败: {exc!r}")
+                finally:
+                    with GOLDEN_LOCK:
+                        GOLDEN_SCAN["done"] += 1
+        snapshot_id = db.create_golden_spoon_snapshot(rows, scan_date, _scan_data_asof(now),
+                                                      rule=rule, timeframe=timeframe)
+        with GOLDEN_LOCK:
+            GOLDEN_SCAN.update(rows=rows, ts=time.time(), snapshot_id=snapshot_id,
+                               phase="扫描完成；数据不足的股票已列出并标记")
+        return True
+    except Exception as exc:
+        obs.record("ERROR", "golden_spoon", f"扫描失败: {exc!r}")
+        with GOLDEN_LOCK:
+            GOLDEN_SCAN["error"] = str(exc)
+        return False
+    finally:
+        with GOLDEN_LOCK:
+            GOLDEN_SCAN["scanning"] = False
 
 ALL_STOCKS_PATH = os.path.join(BASE, "all_stocks.json")
 ALL_LOCK = threading.Lock()
@@ -1487,49 +2299,61 @@ def _scan_one_divs(stock, now):
         bars = [(k[0], k[2]) for k in klines[:last + 1]]  # (日期, 收盘价)
         dif, _, _ = calc_macd([c for _, c in bars])
         closes = [c for _, c in bars]
-        for d in detect_divergences(bars, dif, last, pairs=999):
-            if d["div"] != "bull" or d["p2"] < last - DIV_RECENT + 1:
-                continue   # 只要最近100周期内成立的底背离
-            p2 = d["p2"]
-            cidx = min(d["confirm"], last)   # 确认日索引
+        model_idx = _index_bars()
+        if tf == "week":
+            model_idx = _aggregate_weekly(model_idx, now)
+        mood = _today_mood()
 
-            def _chg(n):
-                """第二低点后n周期的涨幅%, K线不足返回None"""
-                j = p2 + n
-                return round((closes[j] / d["c2"] - 1) * 100, 2) if j <= last else None
-
-            # 共振标签与加权分(纯本地计算)
-            tags, score = _resonance(klines[:last + 1], closes, d["p1"], p2, cidx, tf)
-            # 元标签模型质量分(只用确认日及之前数据, 无未来函数);
-            # 周线信号使用本地聚合后的指数周线对齐; 周线分沿用日线训练模型,
-            # 后续积累周线样本后再做周期专属校准。
+        def _build_div_row(d, lag):
+            cidx = d["confirm"]
+            tags, score = _resonance(klines[:last + 1], closes,
+                                     d["p1"], d["p2"], cidx, tf)
             ml_score = None
-            model_idx = _index_bars()
-            if tf == "week":
-                model_idx = _aggregate_weekly(model_idx, now)
             feats = ml_model.build_features(klines[:last + 1], {
                 "date1": bars[d["p1"]][0], "date2": bars[d["p2"]][0],
                 "price1": d["c1"], "price2": d["c2"],
                 "dif1": d["d1"], "dif2": d["d2"],
                 "score": score, "tags": ",".join(tags),
                 "confirm": bars[cidx][0], "confirm_close": closes[cidx],
-            }, ctx={"idx": model_idx, "mood": _today_mood(),
-                    "ind_mom": 0.0})
+            }, ctx={"idx": model_idx, "mood": mood, "ind_mom": 0.0})
             if feats is not None:
-                ml_score = ml_model.model_score(feats)
-            rows.append({
+                ml_score = ml_model.model_score_for_tf(feats, tf)
+
+            def _chg(n):
+                j = d["p2"] + n
+                return round((closes[j] / d["c2"] - 1) * 100, 2) if j <= last else None
+
+            return {
                 "code": code, "name": stock["name"], "price": stock["price"],
                 "tf": tf, "tf_name": tf_name,
                 "date1": bars[d["p1"]][0], "date2": bars[d["p2"]][0],
                 "price1": d["c1"], "price2": d["c2"],
                 "dif1": round(d["d1"], 3), "dif2": round(d["d2"], 3),
-                "dif_inc": round(d["d2"] - d["d1"], 3),   # DIF增加值
-                "chg3": _chg(3), "chg5": _chg(5),          # 后3/5周期涨幅%
-                "confirm": bars[cidx][0],
-                "confirm_close": closes[cidx],            # 跟踪基准: 确认日收盘
-                "score": score, "tags": ",".join(tags),
-                "ml_score": ml_score,
-            })
+                "dif_inc": round(d["d2"] - d["d1"], 3),
+                "chg3": _chg(3), "chg5": _chg(5),
+                "confirm": bars[cidx][0], "confirm_close": closes[cidx],
+                "score": score, "tags": ",".join(tags), "ml_score": ml_score,
+                "lag": lag,
+            }
+
+        detected_by_lag = {}
+        for lag in (2, 3, 4):
+            detected_by_lag[lag] = [
+                d for d in detect_divergences(bars, dif, last, pairs=999,
+                                              confirm_bars=lag)
+                if d["div"] == "bull" and d["p2"] >= last - DIV_RECENT + 1]
+
+        # Keep the canonical four-bar result in the existing signal table.
+        for detected in detected_by_lag[4]:
+            rows.append(_build_div_row(detected, 4))
+
+        # Earlier independent structures are snapshot-only, so they cannot
+        # rewrite the canonical signal or its follow-up tracking data.
+        for lag in (2, 3):
+            for detected in detected_by_lag[lag]:
+                early = _build_div_row(detected, lag)
+                early["_lag_only"] = True
+                rows.append(early)
         time.sleep(0.05)   # 轻微限速, 避免触发行情接口WAF
     return rows
 
@@ -1558,8 +2382,21 @@ def _next_scan_wait(now):
 SCAN_WORKERS = max(1, int(os.environ.get("SCAN_WORKERS", "16")))   # 全市场扫描并发数
 
 
-def _run_full_scan(scan_date):
-    """全市场底背离扫描主体(16:00定时与前端"立即更新"手动触发共用), 返回是否成功"""
+def _scan_data_asof(now):
+    """返回本次扫描实际允许使用的最后一个完整交易日。"""
+    try:
+        bars = _index_bars() or []
+        complete = [str(row[0])[:10] for row in bars
+                    if row and bar_complete("day", str(row[0])[:10], now)]
+        if complete:
+            return complete[-1]
+    except Exception:
+        pass
+    return (now - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _run_full_scan(scan_date, trigger="auto"):
+    """全市场底背离扫描主体并保存不可变快照, 返回是否成功"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     now = now_cst()
     t0 = time.time()
@@ -1582,9 +2419,12 @@ def _run_full_scan(scan_date):
                     DIV_SCAN["done"] += 2
                 hub_scan_progress()   # 每完成5%推送SSE进度事件
         db.upsert_signals(rows, scan_date)
+        snapshot_id = db.create_div_snapshot(
+            rows, scan_date, _scan_data_asof(now), trigger=trigger)
         with DIV_LOCK:
             DIV_SCAN["rows"] = db.div_rows(DIV_KEEP_DAYS)
             DIV_SCAN["ts"] = time.time()
+            DIV_SCAN["snapshot_id"] = snapshot_id
         obs.record("INFO", "scan",
                    f"全市场底背离扫描完成: {len(rows)}条信号入库, "
                    f"耗时 {time.time()-t0:.0f}s")
@@ -1605,8 +2445,12 @@ def _div_scanner():
         try:
             with DIV_LOCK:
                 DIV_SCAN["rows"] = db.div_rows(DIV_KEEP_DAYS)
-                DIV_SCAN["ts"] = time.mktime(time.strptime(
-                    db.last_scan_date() or "2000-01-01", "%Y-%m-%d"))
+                latest_snapshot = db.div_snapshots(1)
+                # 只使用真实执行过的自动/手动扫描快照，不为旧信号补造扫描时间。
+                DIV_SCAN["snapshot_id"] = latest_snapshot[0]["id"] if latest_snapshot else None
+                DIV_SCAN["ts"] = (latest_snapshot[0]["captured_at"]
+                                   if latest_snapshot else time.mktime(time.strptime(
+                    db.last_scan_date() or "2000-01-01", "%Y-%m-%d")))
             now = now_cst()
             today = now.strftime("%Y-%m-%d")
             manual = _SCAN_NOW.is_set()
@@ -1624,7 +2468,7 @@ def _div_scanner():
                     scan_date = last or (now - timedelta(days=1)).strftime("%Y-%m-%d")
                 else:
                     scan_date = today   # 定时扫描 / 今日定时已完成后的手动刷新
-                ok = _run_full_scan(scan_date)
+                ok = _run_full_scan(scan_date, trigger="manual" if manual else "auto")
             if due and not ok and not manual:
                 _SCAN_NOW.wait(600)   # 定时扫描失败, 10分钟后重试当日(可被手动触发唤醒)
                 continue
@@ -2208,6 +3052,29 @@ class Handler(BaseHTTPRequestHandler):
             with CFG_LOCK:
                 stocks = load_cfg().get("stocks", [])
             self._json(stocks)
+        elif u.path == "/api/news":
+            q = parse_qs(u.query)
+            try:
+                page = int(q.get("page", ["1"])[0])
+                page_size = int(q.get("page_size", ["30"])[0])
+            except (TypeError, ValueError):
+                page, page_size = 1, 30
+            payload = db.news_list(
+                page=page, page_size=page_size,
+                keyword=q.get("q", [""])[0].strip()[:80],
+                source=q.get("source", [""])[0].strip()[:80],
+                sentiment=q.get("sentiment", [""])[0].strip(),
+                ticker=q.get("ticker", [""])[0].strip()[:40],
+                event=q.get("event", [""])[0].strip()[:40],
+            )
+            with NEWS_LOCK:
+                payload["status"] = {**NEWS_STATE}
+            payload["stats"] = db.news_stats()
+            self._json(payload)
+        elif u.path == "/api/news/sources":
+            self._json({"sources": db.news_sources(), "stats": db.news_stats()})
+        elif u.path == "/api/news/refresh":
+            self._json(refresh_news())
         elif u.path == "/api/quotes":
             # 支持 ?codes= 指定代码集(前端实时刷新当前选中标的用, 不拉主力资金流)
             want = [c for c in parse_qs(u.query).get("codes", [""])[0].split(",") if c]
@@ -2218,6 +3085,18 @@ class Handler(BaseHTTPRequestHandler):
                 with CFG_LOCK:
                     stocks = load_cfg().get("stocks", [])
                 self._json(build_quotes(stocks))
+        elif u.path == "/api/stock-profile":
+            code = parse_qs(u.query).get("code", [""])[0].strip().lower()
+            if not code:
+                self._json({"code": "", "industry": "", "concepts": "", "primary_concept": "", "primary_business": ""})
+            else:
+                stock_profile.ensure_async({code})
+                profile = db.stock_profiles({code}).get(code, {})
+                self._json({"code": code,
+                            "industry": profile.get("industry", ""),
+                            "concepts": profile.get("concepts", ""),
+                            "primary_concept": profile.get("primary_concept", ""),
+                            "primary_business": profile.get("primary_business", "")})
         elif u.path == "/api/search":
             q = parse_qs(u.query).get("q", [""])[0]
             self._json(search_suggest(q))
@@ -2238,6 +3117,30 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ts": ts, "interval_sec": RADAR_SEC,
                         "rows": rows, "count": len(rows)})
         elif u.path == "/api/divergences":
+            q = parse_qs(u.query)
+            requested_snapshot_id = q.get("snapshot_id", [""])[0].strip()
+            try:
+                requested_lag = int(q.get("lag", ["4"])[0])
+                lag = requested_lag if requested_lag in (2, 3, 4) else 4
+            except (TypeError, ValueError):
+                lag = 4
+            snapshot_id = requested_snapshot_id
+            snapshot_meta = None
+            snapshot_rows = []
+            if not snapshot_id:
+                with DIV_LOCK:
+                    live_scanning = bool(DIV_SCAN["scanning"])
+                if not live_scanning:
+                    latest = db.div_snapshots(1)
+                    snapshot_id = str(latest[0]["id"]) if latest else ""
+            if snapshot_id:
+                try:
+                    snapshot_meta, snapshot_rows = db.div_snapshot_rows(int(snapshot_id), lag=lag)
+                except (TypeError, ValueError):
+                    snapshot_meta, snapshot_rows = None, []
+                if snapshot_meta is None:
+                    self._json({"ok": False, "msg": "快照不存在"}, 404)
+                    return
             with CFG_LOCK:
                 watch_codes = {s.get("code") for s in load_cfg().get("stocks", [])}
 
@@ -2260,17 +3163,78 @@ class Handler(BaseHTTPRequestHandler):
                 return round((m ** 0.7) * (r ** 0.3) * 100, 1)
 
             with DIV_LOCK:
+                base_rows = (list(snapshot_rows) if snapshot_id
+                             else list(DIV_SCAN["rows"]))
+                if not snapshot_id:
+                    if lag < 4:
+                        base_rows = [
+                            item for item in base_rows
+                            if item.get("_lag_only") and int(item.get("lag") or 0) == lag
+                        ]
+                    else:
+                        base_rows = [item for item in base_rows
+                                     if not item.get("_lag_only")]
                 # ml_score_cal: 校准分(样本外真实胜率%), 不改写库中ml_score原值
                 rows = [{**r, "watch": r["code"] in watch_codes,
-                         "ml_score_cal": (ml_model.calibrated_score(r["ml_score"])
+                         "ml_score_cal": (ml_model.calibrated_score_for_tf(
+                             r["ml_score"], r.get("tf"))
                                          if r.get("ml_score") is not None else None),
                          "prio": _prio(r.get("ml_score")),
                          "fused": _fused(r.get("ml_score"), r.get("score"))}
-                        for r in DIV_SCAN["rows"]]
-                payload = {"ts": DIV_SCAN["ts"], "scanning": DIV_SCAN["scanning"],
-                           "done": DIV_SCAN["done"], "total": DIV_SCAN["total"],
-                           "rows": rows}
+                        for r in base_rows]
+                snapshots = db.div_snapshots()
+                payload = {"ts": (snapshot_meta["captured_at"] if snapshot_meta
+                                   else DIV_SCAN["ts"]),
+                           "scanning": False if snapshot_meta else DIV_SCAN["scanning"],
+                           "done": 0 if snapshot_meta else DIV_SCAN["done"],
+                           "total": 0 if snapshot_meta else DIV_SCAN["total"],
+                           "rows": rows,
+                           "lag": lag,
+                           "snapshot": snapshot_meta,
+                           "snapshots": snapshots}
+            stock_profile.ensure_async({r["code"] for r in rows})
+            profiles = db.stock_profiles({r["code"] for r in rows})
+            for row in rows:
+                profile = profiles.get(row["code"], {})
+                row["industry"] = profile.get("industry", "")
+                row["region"] = profile.get("region", "")
+                row["concepts"] = profile.get("concepts", "")
+                row["primary_concept"] = profile.get("primary_concept", "")
+                row["primary_business"] = profile.get("primary_business", "")
+            payload["profile_pending"] = stock_profile.pending_count({r["code"] for r in rows})
             self._json(payload)
+        elif u.path == "/api/golden-spoon":
+            q = parse_qs(u.query)
+            snapshot_id = q.get("snapshot_id", [""])[0].strip()
+            rule = q.get("rule", [""])[0].strip()
+            timeframe = q.get("timeframe", ["day"])[0].strip()
+            if timeframe not in ("day", "week"):
+                timeframe = "day"
+            snapshots = db.golden_spoon_snapshots(
+                rule=rule if rule in ("strict", "wide") else None,
+                timeframe=timeframe)
+            if snapshot_id:
+                try:
+                    meta, rows = db.golden_spoon_snapshot_rows(int(snapshot_id))
+                except (TypeError, ValueError):
+                    meta, rows = None, []
+                if meta is None:
+                    self._json({"ok": False, "msg": "快照不存在"}, 404)
+                    return
+            elif snapshots:
+                meta, rows = db.golden_spoon_snapshot_rows(snapshots[0]["id"])
+            else:
+                meta, rows = None, []
+            with GOLDEN_LOCK:
+                scanning = GOLDEN_SCAN["scanning"]
+                ts = GOLDEN_SCAN["ts"]
+                done, total, error = (GOLDEN_SCAN["done"], GOLDEN_SCAN["total"],
+                                      GOLDEN_SCAN["error"])
+                phase = GOLDEN_SCAN["phase"]
+            self._json({"snapshot": meta, "snapshots": snapshots, "rows": rows,
+                        "scanning": scanning, "done": done, "total": total,
+                        "error": error, "phase": phase,
+                        "ts": meta["captured_at"] if meta else ts})
         elif u.path == "/api/kline/minute":
             # 当日分时走势(交易时段前端8s轮询, 仅当前选中标的)
             code = parse_qs(u.query).get("code", [""])[0]
@@ -2286,22 +3250,66 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(bars, headers={"X-Kline-Stale": "1" if stale else "0"})
             else:
                 self._json(fetch_kline(code, tf, n))
+        elif u.path == "/api/models":
+            self._json(model_catalog.list_models())
+        elif u.path == "/api/entry-rule":
+            with CFG_LOCK:
+                cfg = load_cfg()
+            buy_rules = _entry_rules(cfg)
+            sell_rules = _sell_rules(cfg)
+            self._json({"rule": buy_rules[0], "rules": ENTRY_RULES,
+                        "entry_rules": buy_rules,
+                        "sell_rule": sell_rules[0], "sell_rules": SELL_RULES,
+                        "selected_sell_rules": sell_rules,
+                        "sell_enabled": bool(cfg.get("sell_alert_enabled", True)),
+                        "timeframes": _intraday_timeframes(cfg),
+                        "timeframe_options": list(INTRADAY_TF_OPTIONS)})
+        elif u.path == "/api/divergence-backtest":
+            q = parse_qs(u.query)
+            try:
+                snapshot_id = int(q.get("snapshot_id", [""])[0])
+            except (TypeError, ValueError):
+                snapshot_id = 0
+            lag_arg = str(q.get("lag", ["all"])[0]).lower()
+            raw_horizons = q.get("horizons", ["1,3,5,10"])[0]
+            try:
+                horizons = tuple(int(x) for x in raw_horizons.split(",") if x.strip())
+            except ValueError:
+                horizons = (1, 3, 5, 10)
+            if lag_arg == "all":
+                by_lag = {
+                    str(lag): db.historical_div_backtest(
+                        snapshot_id, lag, horizons)
+                    for lag in (2, 3, 4)
+                }
+                self._json({"snapshot_id": snapshot_id, "lag": "all",
+                            "horizons": list(horizons), "by_lag": by_lag})
+            else:
+                try:
+                    lag = int(lag_arg)
+                except ValueError:
+                    lag = 4
+                self._json(db.historical_div_backtest(snapshot_id, lag, horizons))
         elif u.path == "/api/stats":
             # 复盘统计: 总览 + 周期/共振分/确认月份分层
             st = db.stats()
             # 模型元信息(含样本外walk-forward指标, 历史分层为样本内会偏乐观)
-            if ml_model.load_model():
-                m = ml_model._MODEL
-                st["ml_meta"] = {k: m.get(k) for k in
-                                 ("auc", "base_win", "n_samples", "trained_at", "wf")}
+            active = model_catalog.active_model_info("week")
+            if active:
+                st["ml_meta"] = {"auc": active.get("auc"),
+                                  "base_win": active.get("base_win"),
+                                  "n_samples": active.get("n_samples"),
+                                  "trained_at": active.get("trained_at"),
+                                  "wf": {"auc": active.get("wf_auc")}}
             self._json(st)
         elif u.path == "/api/model_explain":
-            # 模型解释: 标准化系数绝对值Top10(正=推高胜率, 负=压低胜率)
-            if not ml_model.load_model():
+            # 模型解释: 当前激活周线模型的标准化系数绝对值Top10
+            path = model_catalog.active_model_path("week")
+            if not ml_model.load_model(path):
                 self._json([])
             else:
                 m = ml_model._MODEL
-                names = list(ml_model.EXPANDED)
+                names = m.get("feature_names") or list(ml_model.EXPANDED)
                 coefs = m.get("coef") or []
                 pairs = sorted(zip(coefs, names), key=lambda x: -abs(x[0]))[:10]
                 self._json([{"name": n, "w": round(float(w), 3)}
@@ -2450,6 +3458,99 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/api/entry-rule":
+            if not self._auth_guard():
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length))
+            except Exception:
+                self._json({"ok": False, "msg": "请求格式错误"}, 400)
+                return
+            buy_rule = data.get("rule")
+            sell_rule = data.get("sell_rule")
+            buy_rules = data.get("entry_rules", data.get("rules"))
+            sell_rules = data.get("selected_sell_rules", data.get("sell_rules"))
+            timeframes = data.get("timeframes")
+            if buy_rules is not None and isinstance(buy_rules, str):
+                buy_rules = [buy_rules]
+            if sell_rules is not None and isinstance(sell_rules, str):
+                sell_rules = [sell_rules]
+            if buy_rules is not None:
+                if (not isinstance(buy_rules, list) or not buy_rules
+                        or any(rule not in ENTRY_RULES for rule in buy_rules)):
+                    self._json({"ok": False, "msg": "至少选择一个有效买点规则"}, 400)
+                    return
+                buy_rules = list(dict.fromkeys(buy_rules))
+                buy_rule = buy_rules[0]
+            if sell_rules is not None:
+                if (not isinstance(sell_rules, list) or not sell_rules
+                        or any(rule not in SELL_RULES for rule in sell_rules)):
+                    self._json({"ok": False, "msg": "至少选择一个有效卖点规则"}, 400)
+                    return
+                sell_rules = list(dict.fromkeys(sell_rules))
+                sell_rule = sell_rules[0]
+            if timeframes is not None:
+                if isinstance(timeframes, str):
+                    timeframes = [timeframes]
+                if (not isinstance(timeframes, list)
+                        or not timeframes
+                        or any(tf not in INTRADAY_TF_OPTIONS for tf in timeframes)):
+                    self._json({"ok": False, "msg": "至少选择一个有效盘中周期"}, 400)
+                    return
+                timeframes = list(dict.fromkeys(timeframes))
+            if buy_rule is not None and buy_rule not in ENTRY_RULES:
+                self._json({"ok": False, "msg": "无效的买点规则"}, 400)
+                return
+            if sell_rule is not None and sell_rule not in SELL_RULES:
+                self._json({"ok": False, "msg": "无效的卖点规则"}, 400)
+                return
+            with CFG_LOCK:
+                cfg = load_cfg()
+                if buy_rules is not None:
+                    cfg["entry_rules"] = buy_rules
+                    cfg["entry_rule"] = buy_rules[0]
+                elif buy_rule is not None:
+                    cfg["entry_rule"] = buy_rule
+                    cfg["entry_rules"] = [buy_rule]
+                if sell_rules is not None:
+                    cfg["sell_rules"] = sell_rules
+                    cfg["sell_rule"] = sell_rules[0]
+                elif sell_rule is not None:
+                    cfg["sell_rule"] = sell_rule
+                    cfg["sell_rules"] = [sell_rule]
+                if "sell_enabled" in data:
+                    cfg["sell_alert_enabled"] = bool(data["sell_enabled"])
+                if timeframes is not None:
+                    cfg["intraday_timeframes"] = timeframes
+                save_cfg(cfg)
+                selected_buy_rules = _entry_rules(cfg)
+                selected_sell_rules = _sell_rules(cfg)
+                buy_rule = selected_buy_rules[0]
+                sell_rule = selected_sell_rules[0]
+                sell_enabled = bool(cfg.get("sell_alert_enabled", True))
+                selected_timeframes = _intraday_timeframes(cfg)
+            self._json({"ok": True, "rule": buy_rule, "rules": ENTRY_RULES,
+                        "entry_rules": selected_buy_rules,
+                        "sell_rule": sell_rule, "sell_rules": SELL_RULES,
+                        "selected_sell_rules": selected_sell_rules,
+                        "sell_enabled": sell_enabled,
+                        "timeframes": selected_timeframes,
+                        "timeframe_options": list(INTRADAY_TF_OPTIONS)})
+            return
+        if u.path == "/api/models":
+            if not self._auth_guard():
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length))
+                selected = model_catalog.select_model(data.get("tf"), data.get("model_id"))
+            except (ValueError, TypeError, json.JSONDecodeError) as e:
+                self._json({"ok": False, "msg": str(e) or "模型选择失败"}, 400)
+                return
+            self._json({"ok": True, "selected": selected,
+                        "models": model_catalog.list_models()})
+            return
         if u.path in ("/api/ai/config", "/api/ai/test"):
             # AI选股配置保存 / deepseek连接测试
             if not self._auth_guard():
@@ -2512,6 +3613,44 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 _SCAN_NOW.set()
                 self._json({"ok": True, "msg": "已触发全市场底背离扫描"})
+            return
+        if u.path == "/api/golden-spoon/scan":
+            if not self._auth_guard():
+                return
+            with GOLDEN_LOCK:
+                scanning = GOLDEN_SCAN["scanning"]
+            with DIV_LOCK:
+                div_scanning = DIV_SCAN["scanning"]
+            if scanning:
+                self._json({"ok": False, "msg": "金勺子扫描进行中, 请稍候"})
+                return
+            if div_scanning:
+                self._json({"ok": False, "msg": "底背离全市场扫描正在更新行情缓存，请稍候再触发"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length) if length else b"{}"
+                data = json.loads(raw or b"{}")
+                rule = data.get("rule", "strict")
+                timeframe = data.get("timeframe", "day")
+                if rule not in ("strict", "wide"):
+                    self._json({"ok": False, "msg": "扫描规则无效"}, 400)
+                    return
+                if timeframe not in ("day", "week"):
+                    self._json({"ok": False, "msg": "扫描周期无效"}, 400)
+                    return
+                worker = threading.Thread(target=_run_golden_spoon_scan,
+                                          args=(now_cst().strftime("%Y-%m-%d"), rule, timeframe), daemon=True)
+                worker.start()
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                self._json({"ok": False, "msg": f"扫描请求格式错误: {exc}"}, 400)
+                return
+            except RuntimeError as exc:
+                self._json({"ok": False, "msg": f"启动金勺子扫描失败: {exc}"}, 500)
+                return
+            tf_label = "周线" if timeframe == "week" else "日线"
+            self._json({"ok": True, "msg": f"已触发全市场金勺子扫描（{tf_label}，{'宽范围' if rule == 'wide' else '严格'}规则）",
+                        "rule": rule, "timeframe": timeframe})
             return
         if u.path != "/api/stocks":
             self.send_error(404)
@@ -2609,6 +3748,7 @@ def main():
     threading.Thread(target=_intraday_scanner, daemon=True).start()  # 盘中60分钟背离预览
     threading.Thread(target=_radar_loop, daemon=True).start()  # 手机选股雷达15分钟刷新
     threading.Thread(target=_macro_loop, daemon=True).start()  # 宏观数据每日增量更新(通胀+美债)
+    threading.Thread(target=_news_loop, daemon=True).start()  # RSS资讯流定时更新与情绪标注
     print(f"自选管理 Web UI 已启动: http://{'localhost' if host in ('127.0.0.1', 'localhost') else host}:{port} (绑定 {host})")
     srv.serve_forever()
 

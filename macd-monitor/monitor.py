@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 MACD 金叉/死叉 + 底背离/顶背离 监控 + 飞书机器人提醒
-数据源: 腾讯行情 (ifzq.gtimg.cn)  K线: 1m/5m/30m/60m/日线/周线
+数据源: 腾讯行情 (ifzq.gtimg.cn)  K线: 1m/5m/15m/30m/60m/日线/周线
 用法:
   python3 monitor.py --report   # 查看各周期 MACD 状态与近期信号(不发通知、不写状态)
   python3 monitor.py --once     # 扫描一轮, 输出新信号并退出(可用于测试推送)
@@ -15,6 +15,7 @@ import hmac
 import json
 import logging
 import os
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -26,8 +27,8 @@ CONFIG_PATH = os.path.join(BASE, "config.json")
 STATE_PATH = os.path.join(BASE, "state.json")
 LOG_PATH = os.path.join(BASE, "monitor.log")
 
-TF_MIN = {"1m": 1, "5m": 5, "30m": 30, "60m": 60}
-TF_NAME = {"1m": "1分钟", "5m": "5分钟", "30m": "30分钟", "60m": "60分钟", "day": "日线", "week": "周线"}
+TF_MIN = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
+TF_NAME = {"1m": "1分钟", "5m": "5分钟", "15m": "15分钟", "30m": "30分钟", "60m": "60分钟", "day": "日线", "week": "周线"}
 MIN_BARS = 35          # MACD 至少需要的K线数
 MIN_COUNT = 640        # 分钟线拉取根数
 DAYW_COUNT = 300       # 日线/周线拉取根数
@@ -35,6 +36,12 @@ STATE_LIMIT = 3000     # 状态去重键上限
 
 S = requests.Session()
 S.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,7 +102,7 @@ def _klines_once(code, tf, count):
         url = ("https://ifzq.gtimg.cn/appstock/app/kline/mkline"
                f"?param={code},m{TF_MIN[tf]},,{count}")
         r = S.get(url, timeout=8)
-        # 分钟线接口的key是 m1/m5/m30/m60 (修复: 之前误用 "1m" 查不到数据)
+        # 分钟线接口的key是 m1/m5/m15/m30/m60 (tf名称仍使用1m/5m等)
         # 美股等标的接口不支持: data直接返回空列表, data[code]会抛TypeError
         data = r.json().get("data")
         if not isinstance(data, dict) or code not in data:
@@ -115,6 +122,39 @@ def _klines_once(code, tf, count):
         data = r.json()["data"][code]
     rows = data.get(tf) or data.get("qfq" + tf) or []
     return [(row[0], float(row[2])) for row in rows if len(row) >= 3]
+
+
+def fetch_ohlc_klines(code, tf, count, retries=2):
+    """返回 [(label, open, close, high, low), ...] 时间升序。"""
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            if tf in TF_MIN:
+                url = ("https://ifzq.gtimg.cn/appstock/app/kline/mkline"
+                       f"?param={code},m{TF_MIN[tf]},,{count}")
+                data = S.get(url, timeout=8).json().get("data")
+                if not isinstance(data, dict) or code not in data:
+                    raise ValueError("分钟线接口返回空数据")
+                rows = data[code].get(f"m{TF_MIN[tf]}") or []
+            else:
+                url = ("https://ifzq.gtimg.cn/appstock/app/fqkline/get"
+                       f"?param={code},{tf},,,{count},qfq")
+                response = S.get(url, timeout=8)
+                try:
+                    data = response.json()["data"][code]
+                except Exception:
+                    url = ("https://ifzq.gtimg.cn/appstock/app/kline/kline"
+                           f"?param={code},{tf},,,{count}")
+                    data = S.get(url, timeout=8).json()["data"][code]
+                rows = data.get(tf) or data.get("qfq" + tf) or []
+            return [(row[0], float(row[1]), float(row[2]), float(row[3]), float(row[4]))
+                    for row in rows if len(row) >= 5]
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(1 + attempt)
+    log.info("获取OHLC失败 %s %s: %s", code, tf, last_err)
+    return []
 
 
 def fetch_klines(code, tf, count, retries=2):
@@ -203,16 +243,17 @@ def find_dif_pivots(dif, upto, k=PIVOT_WIN):
     return lows, highs
 
 
-def detect_divergences(bars, dif, last_completed, pairs=1):
-    """在最近 pairs 对相邻DIF极值中检测背离(只用已收盘K线):
-      底背离 bull: 价格创新低 + DIF低点抬高(两个低点均在零轴下方)
-      顶背离 bear: 价格创新高 + DIF高点降低(两个高点均在零轴上方)
-    返回 [{div,p1,p2,c1,c2,d1,d2,confirm}, ...]; confirm=第二个极值确认bar索引,
-    信号在 confirm 收盘后成立, 新鲜度判断与金叉/死叉一致(is_fresh_signal)"""
-    if last_completed < 2 * PIVOT_WIN + DIV_MIN_GAP:
+def detect_divergences(bars, dif, last_completed, pairs=1, confirm_bars=PIVOT_WIN):
+    """按已收盘确认K线数量独立检测底背离/顶背离结构。"""
+    try:
+        confirm_bars = int(confirm_bars)
+    except (TypeError, ValueError):
+        confirm_bars = PIVOT_WIN
+    confirm_bars = max(1, min(PIVOT_WIN, confirm_bars))
+    if last_completed < 2 * confirm_bars + DIV_MIN_GAP:
         return []
     closes = [c for _, c in bars]
-    lows, highs = find_dif_pivots(dif, last_completed)
+    lows, highs = find_dif_pivots(dif, last_completed, k=confirm_bars)
     out = []
     for pivots, kind in ((lows, "bull"), (highs, "bear")):
         # pairs 超过极值数时切片会被钳制到列表头, 导致自身配对, 故按实际数量封顶
@@ -225,10 +266,11 @@ def detect_divergences(bars, dif, last_completed, pairs=1):
                 ok = d1 < 0 and d2 < 0 and c2 < c1 and d2 > d1
             else:
                 ok = d1 > 0 and d2 > 0 and c2 > c1 and d2 < d1
-            if ok:
+            confirm = p2 + confirm_bars
+            if ok and confirm <= last_completed:
                 out.append({"div": kind, "p1": p1, "p2": p2,
                             "c1": c1, "c2": c2, "d1": d1, "d2": d2,
-                            "confirm": p2 + PIVOT_WIN})
+                            "confirm": confirm})
     return out
 
 
@@ -273,8 +315,8 @@ def fmt_label(tf, label):
 # ---------------- 多周期共振 ----------------
 # 同一标的在多个周期上同向信号叠加(如60分钟金叉+日线底背离+周线金叉),
 # 比单周期信号可靠得多。每周期取回看窗口内"最近一个信号"(交叉或背离)。
-RESONANCE_LOOKBACK = {"1m": 30, "5m": 24, "30m": 8, "60m": 8, "day": 5, "week": 3}
-TF_ORDER = {tf: i for i, tf in enumerate(("1m", "5m", "30m", "60m", "day", "week"))}
+RESONANCE_LOOKBACK = {"1m": 30, "5m": 24, "15m": 16, "30m": 8, "60m": 8, "day": 5, "week": 3}
+TF_ORDER = {tf: i for i, tf in enumerate(("1m", "5m", "15m", "30m", "60m", "day", "week"))}
 
 
 def recent_tf_signals(tf, bars, dif, dea, last_completed):
@@ -408,127 +450,166 @@ def send_feishu(cfg, alerts):
 
 
 def send_feishu_card(cfg, alerts):
-    url = str(cfg.get("webhook_url", "")).strip()
     # 卡片颜色按方向: 全部看涨绿/全部看跌红/混合蓝; 标题取统一信号类型
     dirs = {sig_dir(a) for a in alerts}
     template = "green" if dirs == {"bull"} else ("red" if dirs == {"bear"} else "blue")
     words = {sig_word(a) for a in alerts}
     word = words.pop() if len(words) == 1 else "信号"
-    elements = []
+    sections = []
     for a in alerts:
         if a.get("kind") == "div":
             bull = a["div"] == "bull"
             emoji = "🟢" if bull else "🔴"
             w = "底背离" if bull else "顶背离"
             tagA, tagB = ("低点A", "低点B") if bull else ("高点A", "高点B")
-            trend = "价格创新低，DIF低点抬高" if bull else "价格创新高，DIF高点降低"
-            elements.append({
-                "tag": "div",
-                "text": {"tag": "lark_md", "content":
-                         f'{emoji} **{w}**　**{a["name"]}**（{a["code"]}）[{a["group"]}]\n'
-                         f'周期：{TF_NAME[a["tf"]]}　现价：{a["close"]:.2f}\n'
-                         f'{tagA} {fmt_label(a["tf"], a["p1"])}　价格 {a["c1"]:.2f}　DIF {a["d1"]:.3f}\n'
-                         f'{tagB} {fmt_label(a["tf"], a["p2"])}　价格 {a["c2"]:.2f}　DIF {a["d2"]:.3f}\n'
-                         f'{trend}　确认 @{fmt_label(a["tf"], a["label"])}'},
-            })
+            trend = "价格创新低, DIF低点抬高" if bull else "价格创新高, DIF高点降低"
+            sections.append(
+                f'{emoji} **{w} | {a["name"]}** ({a["code"]}) [{a["group"]}]\n'
+                f'周期: **{TF_NAME[a["tf"]]}**    现价: **{a["close"]:.2f}**\n'
+                f'{tagA}: {fmt_label(a["tf"], a["p1"])}    价格 {a["c1"]:.2f}    DIF {a["d1"]:.3f}\n'
+                f'{tagB}: {fmt_label(a["tf"], a["p2"])}    价格 {a["c2"]:.2f}    DIF {a["d2"]:.3f}\n'
+                f'结论: {trend}\n确认: {fmt_label(a["tf"], a["label"])}')
             continue
         emoji = "🟢" if a["cross"] == "golden" else "🔴"
         w = "金叉" if a["cross"] == "golden" else "死叉"
-        extra = "　⚠️未收盘确认" if a.get("forming") else ""
-        elements.append({
-            "tag": "div",
-            "text": {"tag": "lark_md", "content":
-                     f'{emoji} **{w}**　**{a["name"]}**（{a["code"]}）[{a["group"]}]\n'
-                     f'周期：{TF_NAME[a["tf"]]}　价格：{a["close"]:.2f}\n'
-                     f'DIF {a["dif"]:.3f}　DEA {a["dea"]:.3f}　时间：{fmt_label(a["tf"], a["label"])}{extra}'},
-        })
+        extra = "\n⚠️ 状态: 未收盘确认" if a.get("forming") else ""
+        sections.append(
+            f'{emoji} **{w} | {a["name"]}** ({a["code"]}) [{a["group"]}]\n'
+            f'周期: **{TF_NAME[a["tf"]]}**    价格: **{a["close"]:.2f}**\n'
+            f'DIF: {a["dif"]:.3f}    DEA: {a["dea"]:.3f}\n'
+            f'时间: {fmt_label(a["tf"], a["label"])}{extra}')
+    _send_feishu_card_message(cfg, f"MACD {word}提醒 ({len(alerts)}条)",
+                              template=template, label=f"{word} {len(alerts)}条",
+                              sections=sections)
+
+
+def send_feishu_resonance(cfg, alerts):
+    """多周期共振提醒: 用独立分段卡片突出高优先级信号。"""
+    sections = []
+    for a in alerts:
+        bull = a["dir"] == "bull"
+        emoji = "🚀" if bull else "🧨"
+        det = "\n".join(
+            f'- {TF_NAME[t]}: {a["sigs"][t]["word"]} '
+            f'({a["sigs"][t]["ago"]}根前, {fmt_label(t, a["sigs"][t]["label"])})'
+            for t in a["tfs"])
+        sections.append(
+            f'{emoji} **{a["name"]}** ({a["code"]}) [{a["group"]}]\n'
+            f'**{len(a["tfs"])}周期{"看涨" if bull else "看跌"}共振**\n'
+            f'{det}\n'
+            f'现价: **{a["close"]:.2f}**')
+    template = "green" if sig_dir(alerts[0]) == "bull" else "red"
+    _send_feishu_card_message(cfg, f"MACD 多周期共振提醒 ({len(alerts)}条)",
+                              template=template, label=f"多周期共振 {len(alerts)}条",
+                              sections=sections)
+
+
+def _feishu_safe_text(text):
+    """将飞书文本中的全角标点转为ASCII，避免部分客户端显示为问号。"""
+    replacements = str.maketrans({
+        "：": ":", "（": "(", "）": ")", "【": "[", "】": "]",
+        "、": ", ", "，": ",", "；": ";", "。": ".", "｜": "|",
+        "→": "->", "　": " ", "·": "-", "×": "x", "≥": ">=", "≤": "<=",
+        "↑": "^", "↓": "v", "—": "-", "－": "-", "“": '"', "”": '"', "‘": "'", "’": "'",
+    })
+    return str(text).translate(replacements)
+
+
+def _card_text(text, limit=1800):
+    """将普通文本整理为卡片段落, 保留换行并限制单段长度。"""
+    text = _feishu_safe_text(text).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit - 16].rstrip() + "\n...内容已截断"
+
+
+def _send_feishu_payload(cfg, payload, label):
+    """统一发送飞书卡片, 由所有通知入口复用。"""
+    url = str(cfg.get("webhook_url", "")).strip()
+    if not url:
+        return False
+    secret = str(cfg.get("webhook_secret", "")).strip()
+    if secret:
+        ts = str(int(time.time()))
+        payload["timestamp"] = ts
+        payload["sign"] = feishu_sign(secret, ts)
+    try:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        r = S.post(url, data=body,
+                   headers={"Content-Type": "application/json; charset=utf-8"},
+                   timeout=10)
+        res = r.json()
+        if res.get("code") == 0 or res.get("StatusCode") == 0:
+            log.info("飞书卡片已推送: %s", label)
+            return True
+        log.error("飞书卡片推送失败: %s", res)
+    except Exception as e:
+        log.error("飞书卡片推送异常: %s", e)
+    return False
+
+
+def _send_feishu_card_message(cfg, title, text=None, template="blue", label=None, sections=None):
+    """发送统一样式的分段卡片消息。"""
+    if sections is None:
+        sections = [text or ""]
+    clean_sections = []
+    for section in sections:
+        section = _card_text(section).strip()
+        if section:
+            clean_sections.append(section)
+    if not clean_sections:
+        clean_sections = ["-"]
+    elements = []
+    for i, section in enumerate(clean_sections):
+        if i:
+            elements.append({"tag": "hr"})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": section}})
     payload = {
         "msg_type": "interactive",
         "card": {
             "config": {"wide_screen_mode": True},
             "header": {"template": template,
-                       "title": {"tag": "plain_text",
-                                 "content": f"MACD {word}提醒（{len(alerts)}条）"}},
+                       "title": {"tag": "plain_text", "content": title[:40]}},
             "elements": elements,
         },
     }
-    _post_card(cfg, payload, len(alerts))
-
-
-def send_feishu_resonance(cfg, alerts):
-    """多周期共振提醒: 独立高优卡片(与常规信号分开发送, 便于置顶关注)"""
-    url = str(cfg.get("webhook_url", "")).strip()
-    if not url:
-        for a in alerts:
-            log.info("[未配置webhook,仅控制台] %s", fmt_alert_line(a))
-        return
-    elements = []
-    for a in alerts:
-        bull = a["dir"] == "bull"
-        emoji = "🚀" if bull else "🧨"
-        det = "\n".join(
-            f'- {TF_NAME[t]}　{a["sigs"][t]["word"]}　'
-            f'{a["sigs"][t]["ago"]}根K线前 @{fmt_label(t, a["sigs"][t]["label"])}'
-            for t in a["tfs"])
-        elements.append({
-            "tag": "div",
-            "text": {"tag": "lark_md", "content":
-                     f'{emoji} **{a["name"]}**（{a["code"]}）[{a["group"]}]　'
-                     f'**{len(a["tfs"])}周期{"看涨" if bull else "看跌"}共振**\n'
-                     f'{det}\n现价：{a["close"]:.2f}'},
-        })
-    payload = {
-        "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True},
-            "header": {"template": "green" if sig_dir(alerts[0]) == "bull" else "red",
-                       "title": {"tag": "plain_text",
-                                 "content": f"🔥 MACD 多周期共振提醒（{len(alerts)}条）"}},
-            "elements": elements,
-        },
-    }
-    _post_card(cfg, payload, len(alerts))
-
-
-def _post_card(cfg, payload, n):
-    """卡片统一发送入口: 附加签名并POST, 记录结果日志"""
-    url = str(cfg.get("webhook_url", "")).strip()
-    secret = str(cfg.get("webhook_secret", "")).strip()
-    if secret:
-        ts = str(int(time.time()))
-        payload["timestamp"] = ts
-        payload["sign"] = feishu_sign(secret, ts)
-    try:
-        r = S.post(url, json=payload, timeout=10)
-        res = r.json()
-        if res.get("code") == 0 or res.get("StatusCode") == 0:
-            log.info("飞书推送成功: %d 条信号", n)
-        else:
-            log.error("飞书推送失败: %s", res)
-    except Exception as e:
-        log.error("飞书推送异常: %s", e)
+    return _send_feishu_payload(cfg, payload, label or title)
 
 
 def send_feishu_text(cfg, text):
-    """发送纯文本消息到飞书(用于日志/状态同步)"""
-    url = str(cfg.get("webhook_url", "")).strip()
-    if not url:
+    """兼容旧调用名, 实际统一发送为分段飞书卡片。"""
+    text = _feishu_safe_text(text).strip()
+    if not text:
         return
-    payload = {"msg_type": "text", "content": {"text": text}}
-    secret = str(cfg.get("webhook_secret", "")).strip()
-    if secret:
-        ts = str(int(time.time()))
-        payload["timestamp"] = ts
-        payload["sign"] = feishu_sign(secret, ts)
-    try:
-        r = S.post(url, json=payload, timeout=10)
-        res = r.json()
-        if res.get("code") == 0 or res.get("StatusCode") == 0:
-            log.info("飞书文本已推送: %s", text.splitlines()[0][:40])
-        else:
-            log.error("飞书文本推送失败: %s", res)
-    except Exception as e:
-        log.error("飞书文本推送异常: %s", e)
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    lines = text.splitlines()
+    first = lines[0].strip() if lines else "MACD通知"
+    if "MACD监控" in first and ("ERROR" in first or "WARNING" in first or "错误" in first):
+        title = "⚠️ MACD监控告警"
+    elif "已启动" in first or "started" in first.lower():
+        title = "✅ MACD监控已启动"
+    elif "状态" in first or "status" in first.lower():
+        title = "📊 MACD监控状态"
+    elif "自选股买卖点候选" in first:
+        title = "MACD 自选股买卖点候选"
+    elif first.startswith("[MACD监控]"):
+        title = "⚠️ MACD监控日志"
+    else:
+        title = first[:40]
+    if len(paragraphs) > 1:
+        sections = paragraphs[1:] if paragraphs[0] == first else paragraphs
+    else:
+        sections = ["\n".join(lines[1:]).strip() or text]
+    template = "red" if any(word in text for word in ("ERROR", "错误", "失败", "死叉", "卖点", "风险")) else "blue"
+    # 每张卡最多放8个段落, 买卖点候选过多时拆卡, 保持手机端可读性。
+    batch_size = 8
+    total = max(1, (len(sections) + batch_size - 1) // batch_size)
+    for offset in range(0, len(sections), batch_size):
+        batch = sections[offset:offset + batch_size]
+        index = offset // batch_size + 1
+        batch_title = f"{title} ({index}/{total})" if total > 1 else title
+        _send_feishu_card_message(cfg, batch_title, template=template,
+                                  label=batch_title, sections=batch)
 
 
 class FeishuLogHandler(logging.Handler):
@@ -555,7 +636,7 @@ class FeishuLogHandler(logging.Handler):
 
 def is_fresh_signal(tf, label, now):
     """信号是否值得即时推送: 只推刚完成不久的信号。
-    分钟线: K线收盘距今不超过3个周期(1m→3分钟, 5m→15分钟, 30m→90分钟, 60m→3小时);
+    分钟线: K线收盘距今不超过3个周期(1m→3分钟, 5m→15分钟, 15m→45分钟, 30m→90分钟, 60m→3小时);
     日线: 当天; 周线: 本周。
     停机/重启期间错过的历史信号只入库去重、不推送(历史信号无即时意义)。"""
     if tf in TF_MIN:

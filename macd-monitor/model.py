@@ -23,6 +23,13 @@ from bisect import bisect_right
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE, "model.json")
+DAY_MODEL_PATH = os.path.join(BASE, "model_day.json")
+
+# 日线候选模型只使用市场状态特征，避免把形态和市场状态混在一个线性模型中。
+DAY_FEATURES = [
+    "ret20", "ret60", "ma60_pos", "ma20_slope", "atr_pct",
+    "idx_ma60_pos", "idx_ret20",
+]
 
 # 特征名(顺序即模型系数顺序)
 FEATURES = [
@@ -278,83 +285,101 @@ def triple_barrier_label(klines, cidx, atr_val, span=10,
 _MODEL = {"loaded": False, "mean": None, "std": None, "coef": None,
          "intercept": 0.0, "threshold": 50.0, "auc": None, "trained_at": "",
          "lo": None, "hi": None}
+_DAY_MODEL = {"loaded": False}
 
 
 def load_model(path=MODEL_PATH):
+    is_day = (os.path.basename(path).startswith("model_day") or
+              os.path.basename(path).startswith("day-"))
+    target = _DAY_MODEL if is_day else _MODEL
     try:
         with open(path, encoding="utf-8") as f:
             m = json.load(f)
-        _MODEL.update(m)
-        _MODEL["loaded"] = True
+        target.update(m)
+        target["loaded"] = True
     except Exception:
-        _MODEL["loaded"] = False
-    return _MODEL["loaded"]
+        target["loaded"] = False
+    return target["loaded"]
 
 
-def model_score(features, path=MODEL_PATH):
-    """特征dict -> 质量分0-100(LogisticRegression概率)
-
-    流程: 基础特征 -> 交互项展开 -> 缩尾(训练集1/99分位) -> 标准化 -> 线性打分
-    """
-    if not _MODEL["loaded"] and not load_model(path):
+def _score_with_model(features, model, feature_names):
+    """按指定特征子集执行线上纯Python LogisticRegression推理。"""
+    if not model.get("loaded"):
         return None
-    if (not _MODEL.get("std") or not _MODEL.get("mean")
-            or not _MODEL.get("coef")):
-        return None   # 模型文件缺关键字段(残缺/损坏), 不打分
+    if (not model.get("std") or not model.get("mean")
+            or not model.get("coef")):
+        return None
     try:
-        x = expand_features(features)
+        x = [float(features[name]) for name in feature_names]
     except (KeyError, TypeError, ValueError):
         return None
-    if len(x) != len(_MODEL["coef"]):
-        return None   # 特征维度与模型系数不一致(新旧特征错配)
+    if len(x) != len(model["coef"]):
+        return None
     for i, v in enumerate(x):
-        if v is None or (isinstance(v, float) and math.isnan(v)):
+        if math.isnan(v):
             return None
-        lo = _MODEL["lo"][i] if _MODEL["lo"] else None
-        hi = _MODEL["hi"][i] if _MODEL["hi"] else None
+        lo = model["lo"][i] if model.get("lo") else None
+        hi = model["hi"][i] if model.get("hi") else None
         if lo is not None and v < lo:
             v = lo
         if hi is not None and v > hi:
             v = hi
-        sd = _MODEL["std"][i]
-        x[i] = (v - _MODEL["mean"][i]) / (sd if sd > 1e-12 else 1.0)
-    z = _MODEL["intercept"]
-    for c, xi in zip(_MODEL["coef"], x):
+        sd = model["std"][i]
+        x[i] = (v - model["mean"][i]) / (sd if sd > 1e-12 else 1.0)
+    z = model["intercept"]
+    for c, xi in zip(model["coef"], x):
         z += c * xi
     p = 1 / (1 + math.exp(-max(-30, min(30, z))))
     return round(p * 100, 1)
 
 
-def calibrated_score(raw100):
-    """把balanced回归的原始模型分映射为样本外真实胜率(展示层校准)。
+def model_score(features, path=MODEL_PATH):
+    """使用默认模型对特征打分。"""
+    if not _MODEL["loaded"] and not load_model():
+        return None
+    return _score_with_model(features, _MODEL, EXPANDED)
 
-    class_weight="balanced"的LogisticRegression输出概率系统性偏离
-    基础胜率, 不宜直接当"胜率"展示。用walk-forward样本外分桶的实际
-    胜率做分段线性插值, 把0-100原始分校准为"历史同类信号真实胜率%"。
-    无wf分桶数据(旧模型/残缺模型)时原样返回, 保持向后兼容。
-    """
+
+def _active_path(tf):
+    try:
+        from model_catalog import active_model_path
+        return active_model_path(tf)
+    except Exception:
+        return DAY_MODEL_PATH if tf == "day" else MODEL_PATH
+
+
+def model_score_for_tf(features, tf):
+    """按周期加载当前激活模型; 加载失败时回退默认模型。"""
+    path = _active_path(tf)
+    is_day = tf == "day"
+    target = _DAY_MODEL if is_day else _MODEL
+    if not target.get("loaded") or target.get("_path") != path:
+        if not load_model(path):
+            return model_score(features)
+        target["_path"] = path
+    names = target.get("feature_names") or (DAY_FEATURES if is_day else EXPANDED)
+    return _score_with_model(features, target, names) or model_score(features)
+
+
+def _calibrated_score(raw100, model):
     if raw100 is None:
         return None
-    bk = ((_MODEL.get("wf") or {}).get("buckets")) or []
+    bk = ((model.get("wf") or {}).get("buckets")) or []
     if not bk:
         return raw100
     try:
-        # 分桶键形如 "0-40"/"40-60"/">=75" -> 取桶上沿做插值控制点
         pts = []
         for b in bk:
             win = b.get("win")
-            if win is None:
+            if b.get("win") is None:
                 continue
             key = str(b.get("key") or b.get("label") or "")
             nums = re.findall(r"\d+(?:\.\d+)?", key)
             if not nums:
                 continue
-            hi = float(nums[-1])
-            if key.startswith(">="):     # 顶桶(>=75)上沿扩到100
-                hi = 100.0
-            pts.append((hi, float(win)))
+            hi = 100.0 if key.startswith(">=") else float(nums[-1])
+            pts.append((hi, float(b["win"])))
         pts.sort()
-        # 去重(相邻桶上沿重合时保留后值), 至少2个控制点才可插值
         xs, ys = [], []
         for hi, win in pts:
             if xs and hi <= xs[-1]:
@@ -368,7 +393,18 @@ def calibrated_score(raw100):
         i = min(bisect_right(xs, float(raw100)) - 1, len(xs) - 2)
         i = max(i, 0)
         t = (float(raw100) - xs[i]) / (xs[i + 1] - xs[i])
-        t = max(0.0, min(1.0, t))
-        return round(ys[i] + t * (ys[i + 1] - ys[i]), 1)
+        return round(ys[i] + max(0.0, min(1.0, t)) * (ys[i + 1] - ys[i]), 1)
     except Exception:
         return raw100
+
+
+def calibrated_score(raw100):
+    """把默认模型分映射为样本外真实胜率。"""
+    return _calibrated_score(raw100, _MODEL)
+
+
+def calibrated_score_for_tf(raw100, tf):
+    """按信号周期使用对应模型的样本外校准桶。"""
+    if tf == "day" and _DAY_MODEL.get("loaded"):
+        return _calibrated_score(raw100, _DAY_MODEL)
+    return calibrated_score(raw100)

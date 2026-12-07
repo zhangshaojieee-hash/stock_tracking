@@ -34,6 +34,18 @@
         <span>概览</span>
       </a>
       <div class="nav-group">功能区</div>
+      <a class="nav-item" data-view="sentiment" onclick="selectSection('sentiment')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5V9.5M10 19.5V4.5M16 19.5v-7M22 19.5H2"/><path d="m3 7 6-3 6 4 6-5"/></svg>
+        <span>舆情分析</span>
+      </a>
+      <a class="nav-item" data-view="div" onclick="selectSection('div')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12h4l3-7.5 4.5 15 3-7.5h4.5"/></svg>
+        <span>底背离信号</span>
+      </a>
+      <a class="nav-item" data-view="golden" onclick="selectSection('golden')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18h16M6 16c2-8 4-10 6-10s4 2 6 10"/><path d="M8 11c2 2 6 2 8 0"/></svg>
+        <span>金勺子</span>
+      </a>
       <a class="nav-item" data-view="radar" onclick="selectSection('radar')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 12l5-5M12 3v2M21 12h-2M12 21v-2M3 12h2"/><circle cx="12" cy="12" r="1.5"/></svg>
         <span>选股雷达</span>
@@ -41,10 +53,6 @@
       <a class="nav-item" data-view="chart" onclick="selectSection('chart')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 3v3.5M7 16.5V21M17 3v6M17 18v3"/><rect x="4.5" y="6.5" width="5" height="10" rx="1"/><rect x="14.5" y="9" width="5" height="9" rx="1"/></svg>
         <span>图表分析</span>
-      </a>
-      <a class="nav-item" data-view="div" onclick="selectSection('div')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12h4l3-7.5 4.5 15 3-7.5h4.5"/></svg>
-        <span>底背离信号</span>
       </a>
       <a class="nav-item" data-view="ai" onclick="selectSection('ai')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M11 4l1.6 4L16.5 9.6 12.6 11.2 11 15.2 9.4 11.2 5.5 9.6 9.4 8z"/><path d="M18.5 13.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg>
@@ -117,6 +125,44 @@
         </div>
       </section>
 
+      <!-- ===== 视图: 舆情分析 ===== -->
+      <section class="view" id="view-sentiment">
+        <header class="view-head sentiment-head">
+          <div>
+            <h2>舆情分析</h2>
+            <p class="vh-sub">7×24 RSS 快讯 · 自选股实体匹配 · 利好/利空事件标注</p>
+          </div>
+          <div class="vh-actions sentiment-actions">
+            <span class="news-live" id="newsLive"><i></i>等待资讯同步</span>
+            <button class="news-refresh" type="button" onclick="refreshNews(true)" title="立即刷新资讯">↻ 刷新</button>
+          </div>
+        </header>
+        <div class="sentiment-page">
+          <div class="news-summary" id="newsSummary">
+            <div class="news-stat"><span>资讯总数</span><b id="newsTotal">--</b></div>
+            <div class="news-stat positive"><span>利好</span><b id="newsPositive">--</b></div>
+            <div class="news-stat negative"><span>利空</span><b id="newsNegative">--</b></div>
+            <div class="news-stat neutral"><span>中性</span><b id="newsNeutral">--</b></div>
+            <div class="news-stat"><span>最新快讯</span><b id="newsLatest">--</b></div>
+          </div>
+          <div class="panel news-panel">
+            <div class="news-toolbar">
+              <input id="newsQuery" type="search" placeholder="搜索标题、摘要或来源" onkeydown="if(event.key==='Enter') loadNews(1)">
+              <select id="newsSource" onchange="loadNews(1)"><option value="">全部来源</option></select>
+              <select id="newsSentiment" onchange="loadNews(1)">
+                <option value="">全部情绪</option><option value="利好">利好</option>
+                <option value="利空">利空</option><option value="中性">中性</option>
+              </select>
+              <input id="newsTicker" type="search" placeholder="自选股代码/名称" onkeydown="if(event.key==='Enter') loadNews(1)">
+              <button class="news-search" type="button" onclick="loadNews(1)">搜索</button>
+            </div>
+            <div class="news-filter-line"><span id="newsFilterHint">加载资讯中…</span><span id="newsUpdated" class="mono"></span></div>
+            <div class="news-list" id="newsList"><div class="empty">正在加载 RSS 资讯…</div></div>
+            <div class="pager news-pager" id="newsPager"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- ===== 视图: 手机选股雷达 ===== -->
       <section class="view" id="view-radar">
         <header class="view-head">
@@ -161,18 +207,20 @@
         <div class="layout">
           <!-- 左栏: 指数 + 宽基ETF列表 -->
           <aside class="panel etf-panel">
-            <div class="idx-sec">
-              <div class="panel-head">
-                <h2>主要指数</h2>
-                <span class="upd" id="etfUpd"></span>
-              </div>
+            <div class="idx-sec" id="idxSec">
+              <button class="panel-head idx-toggle" id="idxToggle" type="button"
+                      onclick="toggleIdxPanel()" aria-expanded="false"
+                      aria-controls="idxList etfList etfPager">
+                <span class="idx-title"><span class="idx-heading">主要指数与宽基ETF</span><span class="upd" id="etfUpd"></span></span>
+                <span class="idx-chevron" aria-hidden="true">⌄</span>
+              </button>
               <div id="idxList" class="etf-list"><div class="empty">加载中…</div></div>
+              <div class="panel-head etf-heading">
+                <h2>宽基ETF <small>份额≥100亿份</small></h2>
+              </div>
+              <div id="etfList" class="etf-list"><div class="empty">加载中…</div></div>
+              <div class="pager" id="etfPager"></div>
             </div>
-            <div class="panel-head">
-              <h2>宽基ETF <small>份额≥100亿份</small></h2>
-            </div>
-            <div id="etfList" class="etf-list"><div class="empty">加载中…</div></div>
-            <div class="pager" id="etfPager"></div>
           </aside>
 
           <!-- 中栏: K线图 -->
@@ -200,6 +248,20 @@
               <canvas id="kchart"></canvas>
               <div class="chart-tip" id="chartTip"></div>
             </div>
+            <div class="chart-tools">
+              <span class="chart-tool-title">区间</span>
+              <div class="chart-window-tabs" role="group" aria-label="K线显示区间">
+                <button type="button" data-window="60">60</button>
+                <button type="button" data-window="90">90</button>
+                <button type="button" data-window="120" class="active">120</button>
+                <button type="button" data-window="1200">全部</button>
+              </div>
+              <span class="chart-tool-sep"></span>
+              <label><input type="checkbox" data-chart-layer="signals" checked> 背离</label>
+              <label><input type="checkbox" data-chart-layer="td" checked> 九转</label>
+              <label><input type="checkbox" data-chart-layer="crossovers"> 金叉/死叉</label>
+              <label><input type="checkbox" data-chart-layer="limitUp" checked> 涨停</label>
+            </div>
             <div class="chart-slider">
               <div class="range-wrap" id="rangeWrap">
                 <div class="range-track"><div class="range-fill" id="rangeFill"></div></div>
@@ -209,6 +271,24 @@
                 <span class="range-label right" id="rEndLabel"></span>
               </div>
               <span class="slider-count" id="sliderCount"></span>
+            </div>
+            <div class="chart-list-nav" id="chartListNav" hidden>
+              <button type="button" id="chartPrev" class="chart-list-arrow" onclick="stepChartList(-1)"
+                      title="上一只" aria-label="上一只">‹</button>
+              <span id="chartListLabel">底背离列表 -- / --</span>
+              <button type="button" id="chartNext" class="chart-list-arrow" onclick="stepChartList(1)"
+                      title="下一只" aria-label="下一只">›</button>
+            </div>
+            <div class="profile-panel" id="chartProfilePanel">
+              <div class="profile-head">
+                <h3>板块 / 概念</h3>
+                <span class="profile-tip" id="chartProfileTip">展示资料加载中…</span>
+              </div>
+              <div class="profile-grid">
+                <div class="profile-field"><span>行业板块</span><b id="chartIndustry">--</b></div>
+                <div class="profile-field"><span>代表概念 / 主营业务</span><b id="chartConcept">--</b></div>
+                <div class="profile-field profile-field-wide"><span>相关概念</span><b id="chartConcepts">--</b></div>
+              </div>
             </div>
             <div class="share-panel">
               <div class="share-head">
@@ -245,6 +325,7 @@
           </div>
           <div class="vh-actions">
             <button class="stats-btn" onclick="openStats()" title="信号胜率复盘统计">复盘统计</button>
+            <button class="stats-btn" onclick="openDivBacktest()" title="选择历史扫描快照回测确认日后收益">历史回测</button>
             <button class="stats-btn" id="divRescanBtn" onclick="triggerDivRescan()" title="立即重扫全市场底背离(不影响16:00定时扫描)">立即更新</button>
             <button class="stats-btn" onclick="exportDivs()" title="将当前筛选结果导出为CSV(含Excel中文兼容)">导出</button>
             <span class="vh-meta mono" id="divUpd"></span>
@@ -252,7 +333,13 @@
         </header>
         <div class="panel div-panel">
           <div class="div-filters">
-            <select id="divDate" onchange="applyDivFilters()" title="按扫描日期筛选"></select>
+            <select id="divLag" onchange="changeDivLag()" title="选择第二个低点后的已收盘确认K线">
+              <option value="4" selected>确认K线：已收盘第四根（默认）</option>
+              <option value="2">确认K线：已收盘第二根</option>
+              <option value="3">确认K线：已收盘第三根</option>
+            </select>
+            <select id="divDate" onchange="changeDivSnapshot()" title="选择不可变底背离扫描快照"></select>
+            <span class="snapshot-note" id="divSnapshotNote">每次扫描完成后自动保存独立快照</span>
             <select id="divConfirm" onchange="applyDivFilters()" title="按确认日期筛选"></select>
             <select id="divTf" onchange="applyDivFilters()">
               <option value="">日线 + 周线</option>
@@ -277,6 +364,8 @@
               <thead><tr>
                 <th>序号</th>
                 <th class="sortable" id="sortName" onclick="toggleDivSort('name')">股票<span class="si"></span></th>
+                <th>行业板块</th>
+                <th>最高利润主营业务</th>
                 <th class="sortable" id="sortTf" onclick="toggleDivSort('tf')">周期<span class="si"></span></th>
                 <th class="sortable" id="sortDate2" onclick="toggleDivSort('date2')">底背离日期<span class="si"></span></th>
                 <th class="sortable" id="sortPrice2" onclick="toggleDivSort('price2')">价格变化<span class="si"></span></th>
@@ -290,10 +379,40 @@
                 <th class="sortable" id="sortConfirm" onclick="toggleDivSort('confirm')">确认日期<span class="si"></span></th>
               </tr></thead>
               <tbody id="divBody">
-                <tr><td colspan="13" class="empty">加载中…</td></tr>
+                <tr><td colspan="15" class="empty">加载中…</td></tr>
               </tbody>
             </table>
           </div>
+          <div class="div-breakdown" id="divBreakdown">
+            <div class="div-breakdown-head">
+              <div>
+                <h3>行业与代表概念分布</h3>
+                <p id="divBreakdownMeta">按当前筛选结果统计，每只股票只计一次；代表分类取最新财报中主营利润最高的业务</p>
+              </div>
+              <span class="div-breakdown-status" id="divProfileStatus"></span>
+            </div>
+            <div class="div-breakdown-grid">
+              <div class="div-pie-card">
+                <h4>行业板块</h4>
+                <div class="div-pie-row"><div class="div-pie" id="industryPie"></div><div class="div-legend" id="industryLegend"></div></div>
+              </div>
+              <div class="div-pie-card">
+                <h4>代表概念（最高利润业务）</h4>
+                <div class="div-pie-row"><div class="div-pie" id="conceptPie"></div><div class="div-legend" id="conceptLegend"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-golden">
+        <header class="view-head">
+          <div><h2>金勺子</h2><p class="vh-sub">低位底背离 · 量价启动 · 缩量回踩 · 二次启动 · 包含失效形态</p></div>
+          <div class="vh-actions"><button class="stats-btn" type="button" onclick="scanGoldenSpoon()">立即扫描</button><span class="vh-meta mono" id="goldenUpdated"></span></div>
+        </header>
+        <div class="panel div-panel">
+          <div class="div-filters"><select id="goldenTf" onchange="loadGoldenSpoon()"><option value="day">日线</option><option value="week">周线</option></select><select id="goldenRule" onchange="loadGoldenSpoon()"><option value="strict">严格规则</option><option value="wide">宽范围规则</option></select><select id="goldenHistoryFilter" onchange="applyGoldenHistoryFilter()"><option value="all">全部股票</option><option value="enough">仅历史数据足够</option></select><select id="goldenDate" onchange="loadGoldenSpoon(this.value)"></select><span class="snapshot-note" id="goldenNote">仅扫描近期周线勺子和勺柄突破</span><span class="div-count" id="goldenCount"></span></div>
+          <div class="div-table-wrap"><table class="div-table"><thead><tr><th>股票</th><th>阶段</th><th>启动日期</th><th>底背离日期</th><th>低位位置</th><th>横盘幅度</th><th>勺柄压力位</th><th>启动量比</th></tr></thead><tbody id="goldenBody"><tr><td colspan="8" class="empty">等待扫描</td></tr></tbody></table></div>
         </div>
       </section>
 
@@ -434,6 +553,41 @@
         </header>
         <div class="panel sys-page">
           <div class="sys-health" id="sysHealth">加载中…</div>
+          <div class="model-select-panel">
+            <div class="model-select-head">
+              <span>模型版本</span>
+              <span class="model-select-note">切换后影响新扫描和模型分，历史文件不会被覆盖</span>
+            </div>
+            <div id="modelSelectRows" class="model-select-rows">
+              <div class="empty">加载中…</div>
+            </div>
+          </div>
+          <div class="entry-rule-panel">
+            <div class="entry-rule-head">
+              <span>自选股买卖点提醒</span>
+              <span class="model-select-note">同一形态和规则只发送首次触发候选</span>
+            </div>
+            <div class="entry-rule-row">
+              <span class="entry-rule-label">买点规则</span>
+              <div class="entry-rule-options" id="entryRuleOptions">
+                <span class="empty">加载中…</span>
+              </div>
+            </div>
+            <div class="entry-rule-row">
+              <span class="entry-rule-label">卖点规则</span>
+              <div class="entry-rule-options" id="sellRuleOptions">
+                <span class="empty">加载中…</span>
+              </div>
+            </div>
+            <label class="entry-alert-toggle"><input type="checkbox" id="sellAlertEnabled" onchange="saveSellRule(this)"> 启用顶背离卖点候选提醒</label>
+            <div class="intraday-timeframe-row">
+              <span class="intraday-timeframe-label">自选股监控周期</span>
+              <div class="intraday-timeframe-options" id="intradayTimeframeOptions">
+                <span class="empty">加载中…</span>
+              </div>
+            </div>
+            <div class="entry-rule-note" id="entryRuleNote">加载中…</div>
+          </div>
           <div class="sys-loghead">
             <span class="sys-logtitle">事件日志</span>
             <span class="sys-lvls" id="sysLvls">
@@ -459,6 +613,25 @@
       <button class="stats-close" onclick="closeStats()">✕</button>
     </div>
     <div class="stats-body" id="statsBody">加载中…</div>
+  </div>
+</div>
+<!-- 历史底背离列表回测弹窗 -->
+<div class="stats-mask" id="divBacktestBox" style="display:none" onclick="if(event.target===this)closeDivBacktest()">
+  <div class="stats-card">
+    <div class="stats-head">
+      <span class="login-title">历史底背离列表回测</span>
+      <button class="stats-close" onclick="closeDivBacktest()">✕</button>
+    </div>
+    <div class="stats-toolbar">
+      <select id="backtestSnapshot" onchange="runDivBacktest()" title="选择历史扫描快照"></select>
+      <select id="backtestLag" onchange="runDivBacktest()" title="选择确认K线">
+        <option value="all" selected>全部确认K线（按第二/三/四根分组）</option>
+        <option value="4">已收盘第四根</option>
+        <option value="2">已收盘第二根</option>
+        <option value="3">已收盘第三根</option>
+      </select>
+    </div>
+    <div class="stats-body" id="divBacktestBody">请选择扫描快照</div>
   </div>
 </div>
 <div class="toast" id="toast"></div>

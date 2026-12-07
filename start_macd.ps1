@@ -18,10 +18,26 @@ $TunnelErr = Join-Path $AppRoot 'cloudflared.err.log'
 $TunnelArgs = @('tunnel', '--protocol', 'http2', '--url', 'http://127.0.0.1:8688')
 $UrlFile = Join-Path $AppRoot 'cloudflare-url.txt'
 $ConfigPath = Join-Path $CodeRoot 'config.json'
+$Docker = 'D:\Docker\resources\bin\docker.exe'
+$DockerDesktop = 'D:\Docker\Docker Desktop.exe'
+$RssHubName = 'macd-rsshub'
+$RssHubImage = 'diygod/rsshub:latest'
+$RssHubProxy = 'http://host.docker.internal:7897'
 
 function Get-ProjectProcess([string]$Pattern) {
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like "*$Pattern*" }
+}
+
+function Restart-ProjectProcesses {
+    foreach ($pattern in @('webui.py', 'monitor.py')) {
+        $processes = @(Get-ProjectProcess $pattern)
+        foreach ($process in $processes) {
+            Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+            Write-Host "Stopped old process: $pattern (PID $($process.ProcessId))"
+        }
+    }
+    Start-Sleep -Milliseconds 500
 }
 
 function Start-ProjectProcess([string]$Pattern, [string]$Arguments, [string]$OutFile, [string]$ErrFile) {
@@ -38,6 +54,71 @@ function Test-WebUiRunning {
     return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
 }
 
+function Ensure-RssHub {
+    if (-not (Test-Path $Docker)) {
+        Write-Warning "Docker CLI not found: $Docker. RSSHub will rely on Docker Desktop's existing state."
+        return
+    }
+
+    $dockerDir = Split-Path $Docker -Parent
+    if (-not (($env:Path -split ';') -contains $dockerDir)) {
+        $env:Path = "$dockerDir;$env:Path"
+    }
+
+    try {
+        & $Docker info *> $null
+        if ($LASTEXITCODE -ne 0) {
+            if (Test-Path $DockerDesktop) {
+                Write-Host 'Starting Docker Desktop for RSSHub...'
+                Start-Process -FilePath $DockerDesktop -WorkingDirectory (Split-Path $DockerDesktop -Parent)
+            } else {
+                Write-Warning "Docker Desktop executable not found: $DockerDesktop"
+                return
+            }
+            $ready = $false
+            for ($attempt = 1; $attempt -le 60; $attempt++) {
+                Start-Sleep -Seconds 2
+                & $Docker info *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    $ready = $true
+                    break
+                }
+            }
+            if (-not $ready) {
+                Write-Warning 'Docker Desktop did not become ready within 120 seconds. MACD will start, but RSSHub may be unavailable.'
+                return
+            }
+            Write-Host 'Docker Desktop is ready.'
+        }
+
+        $container = (& $Docker ps -a --filter "name=^/$RssHubName$" --format '{{.Names}}|{{.State}}')
+        if ($container -match "^$RssHubName\|running$") {
+            Write-Host "Already running: $RssHubName"
+            return
+        }
+        if ($container) {
+            & $Docker start $RssHubName | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "Started: $RssHubName"
+            } else {
+                Write-Warning "Could not start existing RSSHub container: $RssHubName"
+            }
+            return
+        }
+
+        Write-Host "Creating: $RssHubName"
+        & $Docker run -d --name $RssHubName --restart unless-stopped `
+            -p '127.0.0.1:1200:1200' `
+            -e "HTTP_PROXY=$RssHubProxy" -e "HTTPS_PROXY=$RssHubProxy" -e "ALL_PROXY=$RssHubProxy" `
+            $RssHubImage | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not create RSSHub container: $RssHubName"
+        }
+    } catch {
+        Write-Warning "RSSHub startup check failed: $($_.Exception.Message)"
+    }
+}
+
 function Send-FeishuStartupNotification([string]$PhoneUrl, [string]$AuthToken, $Config) {
     $webhook = [string]$Config.webhook_url
     if ([string]::IsNullOrWhiteSpace($webhook)) {
@@ -51,10 +132,22 @@ function Send-FeishuStartupNotification([string]$PhoneUrl, [string]$AuthToken, $
 
     $startedAt = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $tokenText = if ([string]::IsNullOrWhiteSpace($AuthToken)) { 'not configured' } else { $AuthToken }
-    $text = "MACD monitor started`nTime: $startedAt`nPhone URL: $PhoneUrl`nAccess token: $tokenText`nNote: the temporary URL may change after restart"
     $payload = @{
-        msg_type = 'text'
-        content = @{ text = $text }
+        msg_type = 'interactive'
+        card = @{
+            config = @{ wide_screen_mode = $true }
+            header = @{
+                template = 'blue'
+                title = @{ tag = 'plain_text'; content = 'MACD Monitor Started' }
+            }
+            elements = @(
+                @{ tag = 'div'; text = @{ tag = 'lark_md'; content = "**Phone URL**`n$PhoneUrl" } }
+                @{ tag = 'hr' }
+                @{ tag = 'div'; text = @{ tag = 'lark_md'; content = "**Access token**`n$tokenText" } }
+                @{ tag = 'hr' }
+                @{ tag = 'div'; text = @{ tag = 'lark_md'; content = "Started: $startedAt`nThe temporary URL may change after restart." } }
+            )
+        }
     }
 
     $hmac = $null
@@ -106,11 +199,29 @@ if ($ResetTunnel) {
     Write-Host 'Cleared old Cloudflare Tunnel and URL.' -ForegroundColor Yellow
 }
 
-$config = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+$config = $null
+$configError = $null
+for ($attempt = 1; $attempt -le 5 -and -not $config; $attempt++) {
+    try {
+        $configText = [IO.File]::ReadAllText($ConfigPath, [Text.Encoding]::UTF8)
+        $config = $configText | ConvertFrom-Json
+    } catch {
+        $configError = $_
+        if ($attempt -lt 5) {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+if (-not $config) {
+    throw "Invalid UTF-8 config.json after 5 attempts: $($configError.Exception.Message)"
+}
 if (@($config.stocks).Count -eq 0) {
     Write-Warning "config.json has no stocks. monitor.py will exit until stocks are configured."
 }
 $authToken = [string]$config.webui.auth_token
+
+Ensure-RssHub
+Restart-ProjectProcesses
 
 if (Test-WebUiRunning) {
     Write-Host 'Already running: webui.py'

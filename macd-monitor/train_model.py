@@ -28,6 +28,7 @@ from model import (FEATURES, EXPANDED, expand_features, build_features,
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 AUC_PATH = os.path.join(BASE, "last_train_auc.txt")
+DATASET_VERSION = 2  # 训练/线上上下文已统一为按周期指数且行业动量为0
 
 # --skip-backfill 时跳过阶段1; --use-cache 时复用 dataset.json
 SKIP_BACKFILL = "--skip-backfill" in sys.argv
@@ -67,7 +68,7 @@ def phase1_backfill():
     t0 = time.time()
     for gi, ((code, tf), sigs) in enumerate(groups.items(), 1):
         try:
-            klines = webui.fetch_model_kline(code, tf, 800)
+            klines = webui.fetch_training_kline(code, tf, 800)
         except Exception:
             fail += len(sigs)
             continue
@@ -97,12 +98,16 @@ def phase1_backfill():
 
 
 def _ctx_sources():
-    """准备 ctx 数据源(一次性): 上证指数K线 / 情绪快照 / 行业动量与归属。
-    指数K线走本地缓存(增量+容灾), 网络失败也能用旧数据完成特征对齐"""
+    """准备按周期对齐的指数K线、情绪快照和行业上下文。"""
     import webui
     idx_bars = None
+    idx_by_tf = {}
     try:
         idx_bars = webui.get_kline_cached("sh000001", "day", 800)
+        if idx_bars:
+            idx_by_tf["day"] = idx_bars
+            idx_by_tf["week"] = webui._aggregate_weekly(
+                idx_bars, webui.now_cst())
     except Exception:
         idx_bars = None
     mood_map = db.zt_mood_map()
@@ -121,7 +126,7 @@ def _ctx_sources():
                              GROUP BY code) t
                          ON p.code = t.code AND p.date = t.md"""):
                 code_ind[r["code"]] = r["hybk"]
-    return idx_bars, mood_map, ind_mom_map, code_ind
+    return idx_by_tf, mood_map, ind_mom_map, code_ind
 
 
 def phase2_dataset():
@@ -130,7 +135,8 @@ def phase2_dataset():
         with open(DATASET_PATH, encoding="utf-8") as f:
             rows = json.load(f)
         # 特征维度变更后旧缓存不可用(缺新特征键), 自动作废重建
-        if rows and all(k in rows[0] for k in FEATURES):
+        if (rows and rows[0].get("_dataset_version") == DATASET_VERSION
+                and all(k in rows[0] for k in FEATURES)):
             log(f"[阶段2] 从缓存加载数据集: {len(rows)} 样本")
             return rows
         log("[阶段2] 旧缓存缺新特征键, 作废重建")
@@ -144,15 +150,15 @@ def phase2_dataset():
     for s in sigs:
         groups[(s["code"], s["tf"])].append(s)
     log(f"[阶段2] 信号 {len(sigs)} 条, {len(groups)} 组, 开始拉K线构建数据集")
-    idx_bars, mood_map, ind_mom_map, code_ind = _ctx_sources()
-    if not idx_bars:
+    idx_by_tf, mood_map, _ind_mom_map, _code_ind = _ctx_sources()
+    if not idx_by_tf.get("day"):
         log("[阶段2] 上证指数K线不可用, 无法构建指数特征, 终止(防静默填充)")
         sys.exit(1)
     rows = []
     t0 = time.time()
     for gi, ((code, tf), ss) in enumerate(groups.items(), 1):
         try:
-            klines = webui.fetch_model_kline(code, tf, 800)
+            klines = webui.fetch_training_kline(code, tf, 800)
         except Exception:
             continue
         if len(klines) < 80:
@@ -166,18 +172,17 @@ def phase2_dataset():
             if s["confirm"] not in dates:
                 continue
             cidx = dates.index(s["confirm"])
-            ind = code_ind.get(s["code"])
-            ctx = {"idx": idx_bars,
+            ctx = {"idx": idx_by_tf.get(tf),
                    "mood": mood_map.get(s["confirm"]),
-                   "ind_mom": (ind_mom_map.get((s["confirm"], ind), 0.0)
-                               if ind else 0.0)}
+                   "ind_mom": 0.0}
             feats = build_features(klines, s, ctx)
             if feats is None or atr[cidx] is None:
                 continue
             label = triple_barrier_label(klines, cidx, atr[cidx])
             if label is None:
                 continue
-            rows.append({"id": s["id"], "code": s["code"], "tf": s["tf"],
+            rows.append({"_dataset_version": DATASET_VERSION,
+                         "id": s["id"], "code": s["code"], "tf": s["tf"],
                          "confirm": s["confirm"], "label": label,
                          **feats})
         if gi % 200 == 0:
@@ -191,18 +196,15 @@ def phase2_dataset():
     return rows
 
 
-def _uniqueness_weights(rows, span_bars=10, bar_days=1.5):
-    """同(code,tf)相邻信号的障碍窗口重叠度 -> 权重(独立样本=1.0, 全重叠≈0.4)
-
-    元标签样本天然高度重叠(同一只股票在相邻确认日产生的信号, 标签窗口彼此
-    覆盖), 用唯一性权重降低重叠样本在损失函数中的占比(López de Prado 2018)。
-    """
-    win = timedelta(days=int(span_bars * bar_days))
+def _uniqueness_weights(rows):
+    """按周期计算重叠标签窗口的唯一性权重。"""
     w = [1.0] * len(rows)
     by = defaultdict(list)
     for i, r in enumerate(rows):
         by[(r["code"], r["tf"])].append(i)
-    for idxs in by.values():
+    for (code, tf), idxs in by.items():
+        bar_days = 7.0 if tf == "week" else 1.5
+        win = timedelta(days=int(10 * bar_days))
         idxs.sort(key=lambda i: rows[i]["confirm"])
         ts = [datetime.fromisoformat(rows[i]["confirm"]) for i in idxs]
         for j in range(len(idxs)):
@@ -239,10 +241,13 @@ def phase3_walk_forward(rows):
     for fi, edge in enumerate(date_edges, 1):
         te_end = date_edges[fi] if fi < folds else dates[-1]
         te = (confirms > edge) & (confirms <= te_end)
-        # purge: 训练集裁掉标签窗口(10根K线≈15自然日)伸入测试期的样本
-        cutoff = (datetime.fromisoformat(edge)
-                  - timedelta(days=15)).isoformat()
-        tr = confirms <= cutoff
+        # purge: 日线约15天, 周线约70天, 避免标签窗口跨入测试期
+        purge_days = np.array([
+            70 if r["tf"] == "week" else 15 for r in rows])
+        cutoffs = np.array([
+            (datetime.fromisoformat(edge) - timedelta(days=int(days))).isoformat()
+            for days in purge_days])
+        tr = confirms <= cutoffs
         Xtr, ytr = X[tr], y[tr]
         wtr = uniq[tr]
         Xte, yte = X[te], y[te]
@@ -316,7 +321,9 @@ def phase4_train_save(rows, wf=None, out_path=None, dry_run=False):
     else:
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(model, f, ensure_ascii=False, indent=2)
-        log(f"\n[阶段4] 全量AUC {auc:.3f}, 已保存 {out_path}")
+        import model_catalog
+        archived_id = model_catalog.archive_model(out_path, "week", activate=True)
+        log(f"\n[阶段4] 全量AUC {auc:.3f}, 已保存 {out_path}, 已归档 {archived_id}")
     # 无论是否 dry-run 都落盘, 供 retrain_daily 做上线门槛比对
     with open(AUC_PATH, "w", encoding="utf-8") as f:
         f.write(str(round(auc, 3)))

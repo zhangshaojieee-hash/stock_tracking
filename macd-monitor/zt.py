@@ -128,9 +128,16 @@ def fetch_day(date_str):
     zt_raw = _get(ZT_API, date_str)
     if not zt_raw:                            # 涨停池为空=非交易日或数据未就绪
         return None
+    return normalize_limit_up_pool(zt_raw, date_str)
+
+
+def normalize_limit_up_pool(zt_raw, date_str=""):
+    """Normalize the complete exchange-classified limit-up pool."""
     zb_raw = _get(ZB_API, date_str)
     dt_raw = _get(DT_API, date_str)
-    zt = [r for r in (_norm(x) for x in zt_raw) if _tradable(r)]
+    # Keep the exchange's complete limit-up pool for market-wide strategy scans;
+    # strategy-specific eligibility filters belong to their callers.
+    zt = [_norm(x) for x in zt_raw]
     zb = [r for r in (_norm(x) for x in zb_raw) if _tradable(r)]
     dt = [r for r in (_norm(x) for x in dt_raw) if _tradable(r)]
     return {"date": date_str, "zt": zt, "zb": zb, "dt": dt}
