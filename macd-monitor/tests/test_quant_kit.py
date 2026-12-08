@@ -78,3 +78,13 @@ def test_auction_and_position():
     assert shares > 0 and shares % 100 == 0
     assert qk.position_cap("冰点") == 0.2
     assert qk.position_cap("强势") == 1.0
+
+
+if __name__ == "__main__":
+    test_universe_filters()
+    test_volume_price_indicators()
+    test_risk_reward_and_regime()
+    test_valid_bounce_structure()
+    test_cross_section_normalization()
+    test_auction_and_position()
+    print("QUANT_KIT TESTS PASS")

@@ -11,12 +11,17 @@ import math
 
 MIN_LISTED_BARS = 120          # 上市/可交易历史不足 120 根日K 视为次新股
 MIN_AVG_AMOUNT = 1.0e8         # 近20日日均成交额下限(元); 成交额缺失时用 成交量*收盘价 估算
-ATR_STOP_MULT = 0.75           # 止损 = 第二低点下方 0.75 ATR
+ATR_STOP_MULT = 0.75           # 止损 = 第二低点下方 0.75 ATR(日线)
+MONTHLY_ATR_STOP_MULT = 1.1    # 月级/周线止损倍数(放宽防中线洗盘扫损)
 RR_MIN = 2.0                   # 盈亏比下限
 ONE_WAY_COST_PCT = 0.25        # 单边交易成本+滑点(%)
 ROUND_TRIP_COST_PCT = ONE_WAY_COST_PCT * 2
 ONE_WORD_BOARD_MAX_TURNOVER = 3.0  # 全天换手低于该阈值且开盘封板, 归类为一字通道板
 WEAK_STAGES = ("冰点", "退潮")
+
+DEFAULT_TOP_N = 5              # 默认精选数量
+MAX_PER_SECTOR = 2             # 单行业最大入选只数
+MONTHLY_MAX_CHASE_PCT = 3.5    # 月级候选最高可接受追高幅度(%)
 
 
 def _num(value, default=0.0):
@@ -106,15 +111,134 @@ def cmf(klines, n=20):
     return mfv / vol_sum if vol_sum > 0 else 0.0
 
 
-def vwap(klines):
-    """累计 VWAP 序列; 返回最近一根值。"""
+def vwap(klines, window=20):
+    """近 window 根典型价 (H+L+C)/3 的成交量加权均价; window=None 计算整段。"""
+    if window is None:
+        segment = list(klines)
+    else:
+        segment = list(klines[-int(window):]) if window else []
     pv, vv = 0.0, 0.0
-    for k in klines:
-        close, vol = _num(k[2]), _num(k[5])
-        typical = close  # 日K缺典型价加权, 用收盘价近似
+    for k in segment:
+        high, low, close, vol = _num(k[3]), _num(k[4]), _num(k[2]), _num(k[5])
+        typical = (high + low + close) / 3.0
         pv += typical * vol
         vv += vol
     return pv / vv if vv > 0 else 0.0
+
+
+def anchored_vwap(klines, start_idx):
+    """自 start_idx 起锚定 VWAP(典型价成交量加权); start_idx 越界返回 0。"""
+    if start_idx is None or start_idx < 0 or start_idx >= len(klines):
+        return 0.0
+    return vwap(klines[start_idx:], window=None)
+
+
+def bias_pct(closes, n=5):
+    """收盘相对 n 日均线乖离率(%); 数据不足返回 0。"""
+    closes = [_num(c) for c in closes]
+    if len(closes) < 2:
+        return 0.0
+    n = max(1, int(n))
+    segment = closes[-n:]
+    ma = sum(segment) / len(segment)
+    if ma <= 0:
+        return 0.0
+    return (closes[-1] / ma - 1.0) * 100.0
+
+
+def fundamental_reject_reason(fin):
+    """财务排雷: eps<=0 返回 "eps_non_positive"; ocf_ps<0 返回 "negative_ocf";
+    字段缺失返回 None(不误杀)。fin 为 dict, 键 eps/ocf_ps。"""
+    if not isinstance(fin, dict):
+        return None
+    eps = fin.get("eps")
+    ocf = fin.get("ocf_ps")
+    if eps is not None:
+        try:
+            if float(eps) <= 0:
+                return "eps_non_positive"
+        except (TypeError, ValueError):
+            pass
+    if ocf is not None:
+        try:
+            if float(ocf) < 0:
+                return "negative_ocf"
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def fundamental_bonus(fin):
+    """现金转化率(ccr_avg/ccr)质量加分, 区间 [-3, +10]; 缺失返回 0。"""
+    if not isinstance(fin, dict):
+        return 0.0
+    ccr = fin.get("ccr_avg")
+    if ccr is None:
+        ccr = fin.get("ccr")
+    if ccr is None:
+        return 0.0
+    try:
+        ccr = float(ccr)
+    except (TypeError, ValueError):
+        return 0.0
+    if ccr <= 0:
+        return -3.0
+    if ccr >= 1.5:
+        return 10.0
+    # 0~1.5 线性映射到 0~10
+    return round(ccr / 1.5 * 10.0, 2)
+
+
+def sector_continuity(recent_day_pools, sector, min_daily_zt=2):
+    """统计近几日板块活跃天数与累计涨停数。
+
+    recent_day_pools: [{date, rows:[...]}], 最近一日在最后; row 含 hybk/sector。
+    返回 (streak_days, total_zt); streak_days 为连续活跃尾部天数。
+    """
+    if not sector:
+        return 0, 0
+    active_days = 0
+    total_zt = 0
+    for day in recent_day_pools or []:
+        rows = day.get("rows") or []
+        cnt = 0
+        for r in rows:
+            sec = r.get("hybk") or r.get("sector") or ""
+            if str(sec) == str(sector):
+                cnt += 1
+        if cnt >= int(min_daily_zt):
+            active_days += 1
+            total_zt += cnt
+        else:
+            active_days = 0
+    return active_days, total_zt
+
+
+def max_entry_price(ref_price, max_chase_pct=MONTHLY_MAX_CHASE_PCT):
+    """次日/周一最高可接受介入价 = ref_price*(1+max_chase_pct/100)。"""
+    ref = _num(ref_price)
+    if ref <= 0:
+        return 0.0
+    return round(ref * (1.0 + _num(max_chase_pct) / 100.0), 3)
+
+
+def select_top_diversified(candidates, top_n=DEFAULT_TOP_N,
+                          max_per_sector=MAX_PER_SECTOR, score_key="score",
+                          sector_key="sector"):
+    """按综合分降序取 Top N, 单行业强制 <= max_per_sector; 候选为 dict, 返回列表。"""
+    pool = [dict(c) for c in (candidates or [])]
+    pool.sort(key=lambda c: -_num(c.get(score_key)))
+    out = []
+    sector_cnt = {}
+    for c in pool:
+        sec = str(c.get(sector_key) or "")
+        if sector_cnt.get(sec, 0) >= int(max_per_sector):
+            continue
+        out.append(c)
+        sector_cnt[sec] = sector_cnt.get(sec, 0) + 1
+        if len(out) >= int(top_n):
+            break
+    return out
 
 
 def rs_slope(closes, benchmark, n=20):

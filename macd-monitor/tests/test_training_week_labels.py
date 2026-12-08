@@ -20,3 +20,8 @@ def test_training_week_labels_use_first_trading_day():
     normalized = webui._normalize_training_week_labels(weekly, daily)
 
     assert normalized == [["2026-10-12", 10.0, 11.0, 12.0, 9.0, 100.0]]
+
+
+if __name__ == "__main__":
+    test_training_week_labels_use_first_trading_day()
+    print("TRAINING_WEEK_LABELS TESTS PASS")

@@ -2025,10 +2025,14 @@ def _scan_one_divs(stock, now):
 
         def _build_div_row(d, lag):
             cidx = d["confirm"]
-            tags, score = _resonance(klines[:last + 1], closes,
+            # 严格切片到确认根 cidx: 禁止用最新一根 last 的价格/指标覆盖确认日信号
+            ohlc = klines[:cidx + 1]
+            closes = closes[:cidx + 1]
+            bench_closes = [k[2] for k in model_idx]
+            tags, score = _resonance(ohlc, closes,
                                      d["p1"], d["p2"], cidx, tf)
             ml_score = None
-            feats = ml_model.build_features(klines[:last + 1], {
+            feats = ml_model.build_features(ohlc, {
                 "date1": bars[d["p1"]][0], "date2": bars[d["p2"]][0],
                 "price1": d["c1"], "price2": d["c2"],
                 "dif1": d["d1"], "dif2": d["d2"],
@@ -2039,12 +2043,11 @@ def _scan_one_divs(stock, now):
             if feats is not None:
                 ml_score = ml_model.model_score_for_tf(feats, tf)
 
-            bench_closes = [k[2] for k in model_idx]
-            ohlc = klines[:last + 1]
             atr_value = qk.atr(ohlc)
             entry = closes[cidx]
             low2 = ohlc[d["p2"]][4]
-            stop = low2 - qk.ATR_STOP_MULT * atr_value
+            stop_mult = qk.MONTHLY_ATR_STOP_MULT if tf == "week" else qk.ATR_STOP_MULT
+            stop = low2 - stop_mult * atr_value
             highs = [k[3] for k in ohlc]
             target = qk.resistance(highs, cidx) or entry * 1.15
             rr = qk.risk_reward(entry, stop, target)
@@ -2275,7 +2278,7 @@ def _track_backfill():
 
 AI_PICK_HOUR = 18          # 收盘15:00 + 3小时
 AI_CAND_N = 30              # 送入AI的候选数量(自涨停池动能分Top N)
-AI_TOP_N = 10               # 最终选股数量
+AI_TOP_N = 5                # 最终选股数量(一期统一为 5)
 AI_STATE = {"running": False, "msg": "", "ts": 0}
 AI_RUN_NOW = threading.Event()
 
@@ -2547,10 +2550,15 @@ def run_ai_pick():
         cands = _ai_candidates(pool_rows)
         _fin_fill(cands)          # 注入现金转化率(利润含金量/排雷参考, 库缓存7天)
         cands = [c for c in cands
-                 if not (c["extra"].get("eps") is not None and c["extra"]["eps"] <= 0)
-                 and not (c["extra"].get("ocf_ps") is not None and c["extra"]["ocf_ps"] < 0)]
+                 if not qk.fundamental_reject_reason(c.get("extra") or {})]
         weak_mood = bool(mood and mood.get("stage") in qk.WEAK_STAGES)
-        max_picks = 2 if weak_mood else AI_TOP_N
+        # 极寒(temp<15)强制 0 只; 冰点/退潮最多 2 只; 其余 AI_TOP_N
+        if mood and mood.get("temp") is not None and mood["temp"] < 15:
+            max_picks = 0
+        elif weak_mood:
+            max_picks = 2
+        else:
+            max_picks = AI_TOP_N
         for c in cands:
             c["extra"]["position_cap"] = qk.position_cap(
                 mood.get("stage") if mood else None)
@@ -2587,6 +2595,8 @@ def run_ai_pick():
                     p.setdefault("reason", "动能分Top候选")
                     picks.append(p)
                     chosen.add(c["code"])
+        # 弱情绪/极寒下最终 picks 必须按 max_picks 截断, 不得超出名额
+        picks = picks[:max_picks]
         for p in picks:
             p["source"] = source
             try:
@@ -2688,6 +2698,15 @@ def _pick_track_loop():
                     base = opens[i0 + 1]             # 次日开盘价为真实可执行成本
                     if not base:
                         continue
+                    prev_close = closes[i0] if i0 < len(closes) else None
+                    # 次日开盘高开 >8% 视为透支, 实盘不追; 开盘一字板(开=收=高=低)无法成交
+                    if prev_close:
+                        gap_pct = (base / prev_close - 1) * 100
+                        if gap_pct > 8:
+                            continue
+                    nxt = klines[i0 + 1]
+                    if nxt[1] == nxt[2] == nxt[3] == nxt[4]:
+                        continue   # 开盘一字板, 无法成交
                     fwd = {}
                     for n in (1, 3, 5):
                         j = i0 + n

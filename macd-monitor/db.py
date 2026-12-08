@@ -789,6 +789,26 @@ def zt_pool_rows(date=None):
         return d, [dict(r) for r in rows]
 
 
+def zt_recent_pools(days=3, exclude_date=None):
+    """返回近 days 个交易日涨停池快照列表(最近一日在最后); exclude_date 跳过指定日期。
+
+    口径复用 zt_pool_rows; 返回 [{date, rows:[...]}]。
+    """
+    days = max(1, int(days or 3))
+    with conn() as c:
+        q = "SELECT DISTINCT date FROM zt_pool ORDER BY date DESC LIMIT ?"
+        dates = [r[0] for r in c.execute(q, (days + (1 if exclude_date else 0),))]
+    out = []
+    for d in reversed(dates):
+        if exclude_date and d == exclude_date:
+            continue
+        _, rows = zt_pool_rows(d)
+        out.append({"date": d, "rows": rows})
+        if len(out) >= days:
+            break
+    return out
+
+
 def zt_mood_of(date=None):
     """指定日(默认最近一份)情绪快照"""
     with conn() as c:

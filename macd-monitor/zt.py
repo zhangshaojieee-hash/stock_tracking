@@ -141,13 +141,23 @@ def fetch_day(date_str):
 
 # ---------------- 短线动能评分 ----------------
 
-def score_pool(day):
-    """对涨停池逐只打短线动能分(0-100), 就地写入 score/tags 并按分降序; 返回day"""
+def score_pool(day, recent_days=None):
+    """对涨停池逐只打短线动能分(0-100), 就地写入 score/tags 并按分降序; 返回day
+
+    recent_days: 近几日 day dict 列表(最近一日在最后), 用于板块连续性加分。
+    """
     rows = day["zt"]
     sec_cnt = {}                              # 板块效应: 同行业涨停家数
     for r in rows:
         if r["hybk"]:
             sec_cnt[r["hybk"]] = sec_cnt.get(r["hybk"], 0) + 1
+    # 近 3 日板块连续性: sector -> (streak_days, total_zt)
+    sec_streak = {}
+    if recent_days:
+        for r in rows:
+            if r["hybk"]:
+                sec_streak[r["hybk"]] = qk.sector_continuity(
+                    recent_days, r["hybk"])
     for r in rows:
         s = 0.0
         # 1) 封板时间(25): 一字/开盘半小时内最强, 尾盘板最弱
@@ -174,7 +184,23 @@ def score_pool(day):
         lt = r["ltsz"]
         s += 16 if 20 <= lt <= 100 else 13 if lt <= 200 else 9 if lt <= 500 else 3
         # 5) 封单强度(10): 封单资金/流通市值
-        s += 10 if r["seal"] >= 3 else 7 if r["seal"] >= 1.5 else 4
+        seal = r.get("seal", 0) or 0
+        s += 10 if seal >= 3 else 7 if seal >= 1.5 else 4
+        # 5b) 封单/成交额比 seal_to_amount: 区间 -2 ~ +4 分
+        sa = r.get("seal_to_amount")
+        if sa is not None:
+            try:
+                sa_v = float(sa)
+                if sa_v >= 1.5:
+                    s += 4
+                elif sa_v >= 0.8:
+                    s += 2
+                elif sa_v >= 0.3:
+                    s += 1
+                elif sa_v <= 0:
+                    s -= 2
+            except (TypeError, ValueError):
+                pass
         # 6) 连板结构(12): 2板确认动量, 3板龙头, 高位板风险大
         s += {1: 8, 2: 12, 3: 11}.get(r["lbc"], 7)
         # 7) 板密度(5): ct/days>=0.6 主升浪形态(如5天3板)
@@ -183,6 +209,13 @@ def score_pool(day):
         # 8) 板块效应(8): 同板块>=3只涨停为当日主线
         c = sec_cnt.get(r["hybk"], 1) if r["hybk"] else 1
         s += 8 if c >= 3 else 4 if c == 2 else 0
+        # 9) 近 3 日板块连续性加分(+0~+6): 连续活跃天数映射
+        streak_days, total_zt = sec_streak.get(r["hybk"], (0, 0))
+        r["sec_streak_days"] = streak_days
+        if streak_days >= 2:
+            s += 6 if streak_days >= 3 else 4
+        elif streak_days == 1:
+            s += 2
         r["score"] = round(min(100, s))
         r["sec_n"] = c
         one_word = r["hs"] < qk.ONE_WORD_BOARD_MAX_TURNOVER and t <= 930
@@ -214,10 +247,12 @@ def score_pool(day):
             tags.append("尾盘板")
         if r["zbc"] >= 2:
             tags.append("烂板")
-        if r["seal"] >= 3:
+        if seal >= 3:
             tags.append("强封单")
         if c >= 3:
             tags.append("板块效应")
+        if streak_days >= 1:
+            tags.append(f"主线连{streak_days}日")
         r["tags"] = ",".join(tags)
     rows.sort(key=lambda r: -r["score"])
     return day
